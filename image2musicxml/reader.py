@@ -1,0 +1,349 @@
+"""Legge le pagine: note con homr, testo e nomi degli accordi con RapidOCR, diagrammi con OpenCV.
+
+Il risultato è una struttura di soli dizionari e liste, con le coordinate dell'immagine
+originale: si può salvare in JSON e ricostruire lo spartito senza rileggere la foto.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from .diagrams import find_diagrams, pitch_classes
+
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+PDF_DPI = 250
+_lock = threading.Lock()  # i modelli non sono pensati per girare in parallelo
+_ocr = None
+
+
+class UnreadableInput(Exception):
+    """Un problema che l'utente può risolvere (file sbagliato, nessun pentagramma...)."""
+
+
+def prepare_pages(files: list[Path], folder: Path) -> list[Path]:
+    """Converte foto e PDF in una sequenza di PNG, una per pagina."""
+    pages: list[Path] = []
+    for file in files:
+        suffix = file.suffix.lower()
+        images = []
+        try:
+            if suffix == ".pdf":
+                import pypdfium2
+
+                document = pypdfium2.PdfDocument(str(file))
+                images = [page.render(scale=PDF_DPI / 72).to_pil() for page in document]
+            elif suffix in IMAGE_SUFFIXES:
+                # La foto del telefono contiene spesso la rotazione solo nei metadati
+                images = [ImageOps.exif_transpose(Image.open(file))]
+        except Exception as error:
+            raise UnreadableInput(f"Non riesco ad aprire {file.name}: {error}") from error
+        if not images:
+            raise UnreadableInput(f"{file.name}: formato non supportato (usa JPG, PNG o PDF)")
+        for image in images:
+            target = folder / f"pagina-{len(pages) + 1}.png"
+            image.convert("RGB").save(target)
+            pages.append(target)
+    return pages
+
+
+def _get_ocr():
+    global _ocr
+    if _ocr is None:
+        import logging
+
+        from rapidocr import RapidOCR
+
+        logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+        _ocr = RapidOCR()
+    return _ocr
+
+
+# --- note ---------------------------------------------------------------------------------
+
+
+def _read_staves(path: Path) -> list[dict]:
+    from homr.main import (
+        NoStaffDetectedError,
+        ProcessingConfig,
+        detect_staffs_in_image,
+        download_weights,
+    )
+    from homr.staff_parsing import parse_staff_image
+    from homr.staff_regions import StaffRegions
+    from homr.system_repair import repair_systems
+    from homr.transformer.configs import Config
+
+    download_weights(False, False, False)
+    options = ProcessingConfig(
+        enable_debug=False,
+        enable_cache=False,
+        write_staff_positions=False,
+        read_staff_positions=False,
+        selected_staff=-1,
+        transformer_use_gpu=False,
+        segnet_use_gpu=False,
+        coreml_encoder=False,
+        title_detection=False,
+    )
+    try:
+        rows, image, debug, _, _, to_input = detect_staffs_in_image(str(path), options)
+    except NoStaffDetectedError as error:
+        raise UnreadableInput(
+            "Non ho trovato pentagrammi. Serve una pagina dritta, a fuoco e ben illuminata."
+        ) from error
+    rows = repair_systems(debug, rows)
+    config = Config()
+    config.use_gpu_inference = False
+    regions = StaffRegions(rows)
+
+    def point(x: float, y: float) -> list[float]:
+        px, py = to_input((float(x), float(y)))
+        return [round(float(px), 1), round(float(py), 1)]
+
+    systems = []
+    index = 0
+    for row in rows:
+        staves = []
+        for staff in row.staffs:
+            symbols = parse_staff_image(debug, index, staff, image, regions, config, to_input)
+            index += 1
+            if not symbols:
+                continue
+            grid = []
+            for g in staff.grid[:: max(1, len(staff.grid) // 24)] + [staff.grid[-1]]:
+                line = [point(g.x, y) for y in g.y]
+                grid.append([line[0][0], [p[1] for p in line]])
+            tokens = []
+            for s in symbols:
+                at = s.image_coordinates or (None, None)
+                tokens.append(
+                    [s.rhythm, s.pitch, s.lift, s.articulation, s.slur, s.position]
+                    + [None if v is None else round(float(v), 1) for v in at]
+                )
+            staves.append(
+                {
+                    "grand": bool(staff.is_grandstaff),
+                    "grid": grid,
+                    "unit": float(np.median(np.diff(np.array([g[1][:5] for g in grid]), axis=1))),
+                    "heads": sorted(point(*n.center) for n in staff.get_notes()),
+                    "tokens": tokens,
+                }
+            )
+        if staves:
+            systems.append({"staves": staves})
+    return systems
+
+
+def line_y(staff: dict, x: float, line: int) -> float:
+    """Altezza di una riga del pentagramma (0 = in alto, -1 = in basso) nel punto x."""
+    grid = staff["grid"]
+    return float(np.interp(x, [g[0] for g in grid], [g[1][line] for g in grid]))
+
+
+def _staff_contrast(gray: np.ndarray, staff: dict) -> float:
+    """Quanto sono scure le righe: quelle che traspaiono dal retro del foglio sono pallide."""
+    values = []
+    for x in np.linspace(staff["grid"][0][0], staff["grid"][-1][0], 80)[4:-4]:
+        for line in range(5):
+            y, half = line_y(staff, x, line), staff["unit"] / 2
+            column = gray[max(0, int(y - half)) : int(y + half) + 1, int(np.clip(x, 0, gray.shape[1] - 1))]
+            if len(column):
+                values.append((float(column.max()) - float(column.min())) / max(1.0, float(column.max())))
+    return float(np.median(values)) if values else 0.0
+
+
+# --- testo --------------------------------------------------------------------------------
+
+_ITALIAN = {"DO": "C", "RE": "D", "MI": "E", "FA": "F", "SOL": "G", "LA": "A", "SI": "B"}
+_CHORD = re.compile(
+    r"^(?P<root>[A-G])(?P<alter>[b#♭♯]?)"
+    r"(?P<kind>(?:maj|min|dim|aug|sus|add|no|alt|M|m|°|º|ø|Δ|\+|-|[2-79]|1[13]|[b#♭♯](?=\d)|\(|\)|,)*)"
+    r"(?:/(?P<bass>[A-G][b#♭♯]?))?$"
+)
+
+
+def parse_chord(text: str) -> dict | None:
+    """'Bb' -> {'root': 'B', 'alter': -1, 'kind': '', 'bass': ''}; None se non è un accordo."""
+    text = re.sub(r"^\[?\d{1,2}[.,]\s*", "", text)  # "1.C": l'accordo è sotto un finale numerato
+    text = re.sub(r"[\s。.·'`’_]", "", text).replace("♭", "b").replace("♯", "#")
+    italian = re.match(r"^(DO|RE|MI|FA|SOL|LA|SI)(?![a-z])", text) or re.match(
+        r"^(Do|Re|Mi|Fa|Sol|La|Si)(?=$|[b#m\-0-9/])", text
+    )
+    if italian:
+        text = _ITALIAN[italian[1].upper()] + text[italian.end() :]
+    match = _CHORD.match(text)
+    if not match:
+        return None
+    alter = {"b": -1, "#": 1}.get(match["alter"], 0)
+    return {"root": match["root"], "alter": alter, "kind": match["kind"], "bass": match["bass"] or ""}
+
+
+def _ocr_words(image: np.ndarray, x0: float = 0, y0: float = 0, scale: float = 1) -> list[dict]:
+    """Parole riconosciute con la loro posizione, in coordinate della pagina."""
+    # RapidOCR ricorda le opzioni della chiamata precedente: vanno passate sempre tutte
+    result = _get_ocr()(image, use_det=True, use_cls=True, use_rec=True, return_word_box=True)
+    words = []
+    if getattr(result, "boxes", None) is None or not result.word_results:
+        return words
+    for row, line in enumerate(result.word_results):
+        for text, score, box in line or []:
+            box = np.asarray(box, dtype=float) / scale + [x0, y0]
+            words.append(
+                {
+                    "text": text,
+                    "score": round(float(score), 2),
+                    "row": row,
+                    "x0": round(float(box[:, 0].min()), 1),
+                    "x1": round(float(box[:, 0].max()), 1),
+                    "y": round(float(box[:, 1].mean()), 1),
+                    "h": round(float(box[:, 1].max() - box[:, 1].min()), 1),
+                }
+            )
+    return words
+
+
+def _chord_name(image: np.ndarray, diagram: dict, unit: float) -> tuple[dict | None, str]:
+    x0, y0, x1, _ = diagram["box"]
+    margin = (x1 - x0) * 0.45
+    candidates = []
+    # Il nome sta sopra il riquadro, più in alto se in mezzo ci sono cerchietti o un arco
+    for top, bottom in ((3.2, 0.7), (3.6, 1.1), (2.9, 0.4), (4.2, 1.2)):
+        a, b = int(max(0, y0 - top * unit)), int(y0 - bottom * unit)
+        crop = image[a:b, int(max(0, x0 - margin)) : int(x1 + margin)]
+        if crop.size == 0 or crop.shape[0] < 6:
+            continue
+        crop = cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+        out = _get_ocr()(crop, use_det=False, use_cls=False, use_rec=True, return_word_box=False)
+        for text, score in zip(out.txts or [], out.scores or []):
+            chord = parse_chord(text)
+            if chord:
+                candidates.append((matches_diagram(chord, diagram), float(score), text, chord))
+    if not candidates:
+        return None, ""
+    best = max(candidates, key=lambda c: (c[0], c[1]))
+    return best[3], best[2]
+
+
+def chord_tones(chord: dict) -> set[int]:
+    root = ({"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[chord["root"]] + chord["alter"]) % 12
+    kind = chord["kind"]
+    minor = bool(re.match(r"^(m(?!aj)|min|-)", kind))
+    third = 5 if "sus4" in kind or kind == "sus" else 2 if "sus2" in kind else 3 if minor or re.match("dim|°|º|ø", kind) else 4
+    return {root, (root + third) % 12}
+
+
+def matches_diagram(chord: dict, diagram: dict) -> bool:
+    return chord_tones(chord) <= pitch_classes(diagram)
+
+
+def _read_text(image: np.ndarray, gray: np.ndarray, systems: list[dict]) -> tuple[list[dict], list[dict], float | None]:
+    unit = float(np.median([s["unit"] for row in systems for s in row["staves"]]))
+    words = _page_words(image, systems)
+
+    chords = []
+    for diagram in find_diagrams(gray, unit):
+        chord, text = _chord_name(image, diagram, unit)
+        x0, y0, x1, _ = diagram["box"]
+        chords.append({"chord": chord, "text": text, "x": (x0 + x1) / 2, "y": y0, "diagram": diagram})
+
+    # Nomi di accordi senza diagramma: parole isolate sopra un sistema
+    tops = [row["staves"][0] for row in systems]
+    for word in words:
+        chord = parse_chord(word["text"])
+        x = (word["x0"] + word["x1"]) / 2
+        above = [(line_y(t, x, 0) - word["y"]) / t["unit"] for t in tops]
+        if not chord or word["score"] < 0.7 or not any(1 < a < 11 for a in above):
+            continue
+        same_row = [w for w in words if abs(w["y"] - word["y"]) < unit and w is not word]
+        in_lyrics = any(re.search(r"[a-zàèéìòù]{3}", w["text"]) and not parse_chord(w["text"]) for w in same_row)
+        near = any(abs(c["x"] - x) < 3 * unit and abs(c["y"] - word["y"]) < 7 * unit for c in chords)
+        if not near and not in_lyrics:
+            chords.append({"chord": chord, "text": word["text"], "x": x, "y": word["y"], "diagram": None})
+    first = systems[0]["staves"][0]
+    tempo = _tempo(words, first)
+    if tempo is None:
+        # Indicazione piccola: si riguarda più da vicino l'angolo sopra il primo pentagramma
+        x0, y1 = int(first["grid"][0][0]), int(min(g[1][0] for g in first["grid"]) + unit)
+        y0 = int(max(0, y1 - 11 * unit))
+        corner = image[y0:y1, x0 : x0 + int(45 * unit)]
+        if corner.size:
+            corner = cv2.resize(corner, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            tempo = _tempo(_ocr_words(corner, x0, y0, 2), first)
+    return words, chords, tempo
+
+
+def _page_words(image: np.ndarray, systems: list[dict]) -> list[dict]:
+    """OCR a strisce, tagliate a metà dei pentagrammi: così il testo resta grande anche su pagine fitte."""
+    staves = [s for row in systems for s in row["staves"]]
+    cuts = [0]
+    for staff in staves:
+        middle = int(np.mean([np.mean(g[1]) for g in staff["grid"]]))
+        if middle - cuts[-1] > 6 * staff["unit"]:
+            cuts.append(middle)
+    cuts.append(image.shape[0])
+    words = []
+    for number, (a, b) in enumerate(zip(cuts, cuts[1:])):
+        # Una pagina curva può spingere il testo oltre il taglio: un po' di margine su entrambi i lati
+        margin = int(2 * staves[0]["unit"])
+        top, bottom = max(0, a - margin), min(image.shape[0], b + margin)
+        strip = image[top:bottom]
+        # Ingrandire serve solo se la foto è piccola; su testo già nitido peggiora la lettura
+        scale = min(2.0, 14 / staves[0]["unit"], 2000 / max(strip.shape[:2]))
+        if staves[0]["unit"] < 9 and scale > 1.05:
+            strip = cv2.resize(strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        else:
+            scale = 1.0
+        for word in _ocr_words(strip, 0, top, scale):
+            if a <= word["y"] < b:
+                word["row"] += 1000 * number
+                words.append(word)
+    return words
+
+
+def _tempo(words: list[dict], first_staff: dict) -> float | None:
+    """'♩ = 68' in cima alla pagina, anche se l'OCR lo ha letto in più pezzi."""
+    unit = first_staff["unit"]
+    limit = min(g[1][0] for g in first_staff["grid"]) + 2 * unit
+    top = sorted((w for w in words if w["y"] < limit), key=lambda w: w["x0"])
+    for sign in (w for w in top if re.search("[=＝]", w["text"])):
+        row = [w for w in top if abs(w["y"] - sign["y"]) < 1.2 * unit and sign["x0"] <= w["x0"] < sign["x1"] + 5 * unit]
+        match = re.search(r"[=＝]\s*(?:ca?\.?\s*)?(\d{2,3})\b", " ".join(w["text"] for w in row))
+        if match and 20 <= int(match[1]) <= 300:
+            return float(match[1])
+    return None
+
+
+def read_page(path: Path) -> dict:
+    """Tutto quello che si legge su una pagina."""
+    with _lock:
+        image = cv2.imread(str(path))
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        systems = _read_staves(path)
+        for row in systems:
+            for staff in row["staves"]:
+                staff["contrast"] = round(_staff_contrast(gray, staff), 3)
+        words, chords, tempo = _read_text(image, gray, systems)
+    return {
+        "width": image.shape[1],
+        "height": image.shape[0],
+        "systems": systems,
+        "words": words,
+        "chords": chords,
+        "tempo": tempo,
+    }
+
+
+def read_pages(paths: list[Path], progress: Callable[[int, int], None] = lambda done, total: None) -> list[dict]:
+    pages = []
+    for i, path in enumerate(paths):
+        progress(i, len(paths))
+        pages.append(read_page(path))
+    progress(len(paths), len(paths))
+    return pages

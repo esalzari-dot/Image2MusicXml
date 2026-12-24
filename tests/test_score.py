@@ -1,0 +1,226 @@
+"""Prove sulla ricostruzione e sui file, con simboli inventati: non servono i modelli di lettura."""
+
+import xml.etree.ElementTree as ET
+import zipfile
+from fractions import Fraction as F
+
+import cv2
+import mido
+import numpy as np
+import pytest
+
+from image2musicxml.convert import Choices, apply_choices, describe, write_all
+from image2musicxml.diagrams import find_diagrams, pitch_classes
+from image2musicxml.midi import playback_order
+from image2musicxml.reader import parse_chord
+from image2musicxml.score import MeasureInfo, build_score, hyphenate, lyric_notes, lyrics_to_text, text_to_lyrics
+
+BAR = ["barline", ".", ".", ".", ".", ".", None, None]
+JOIN = ["chord", ".", ".", ".", ".", ".", None, None]
+
+
+def n(kern, pitch, lift="_", slur="_", x=None, position="upper"):
+    return [f"note_{kern}", pitch, lift, "_", slur, position, x, 0]
+
+
+def r(kern, position="upper"):
+    return [f"rest_{kern}", "_", "_", "_", "_", position, None, None]
+
+
+def sign(name, position="."):
+    return [name, ".", ".", ".", ".", position, None, None]
+
+
+def staff(tokens, top=100, grand=False, contrast=1.0):
+    lines = [top + 10 * i for i in range(5)] + ([top + 100 + 10 * i for i in range(5)] if grand else [])
+    return {"grand": grand, "grid": [[50, lines], [1050, lines]], "unit": 10.0, "heads": [], "tokens": tokens, "contrast": contrast}
+
+
+def page(*systems, words=(), chords=(), tempo=None):
+    return {"width": 1100, "height": 1500, "systems": [{"staves": list(s)} for s in systems], "words": list(words), "chords": list(chords), "tempo": tempo}
+
+
+HEAD = [sign("clef_G2"), sign("keySignature_0"), sign("timeSignature4/4")]
+WHOLE = [n("1", "C4"), BAR]
+
+
+def test_hidden_staff_is_filled_with_rests():
+    """Un sistema con il solo accompagnamento, poi uno con voce e accompagnamento."""
+    voice = [sign("clef_G2_8vb"), n("1", "C5"), BAR]
+    guitar = [sign("clef_G2"), n("1", "E4"), BAR]
+    score = build_score([page([staff(HEAD + WHOLE)], [staff(voice, 300), staff(guitar, 400)])])
+    assert len(score.info) == 2 and len(score.parts) == 2
+    assert not any(e.notes for e in score.parts[0].measures[0])
+    assert [e.notes[0].midi for e in score.parts[1].measures[1]] == [64]
+    assert score.parts[0].measures[1][0].notes[0].midi == 60  # l'8 sotto la chiave abbassa di un'ottava
+
+
+def test_pale_staff_from_the_other_side_is_ignored():
+    ghost = staff([sign("clef_G2"), n("4", "_"), r("4"), BAR], 300, contrast=0.07)
+    score = build_score([page([staff(HEAD + WHOLE)], [ghost], [staff([sign("clef_G2")] + WHOLE, 500)])])
+    assert len(score.info) == 2
+
+
+def test_two_voices_and_ties():
+    tokens = HEAD + [n("1", "D4"), JOIN, r("16"), n("16", "A4"), n("8", "D5"), n("4", "F5", slur="slurStart"), n("2", "F5", slur="slurStop"), BAR]
+    score = build_score([page([staff(tokens)])])
+    events = score.parts[0].measures[0]
+    assert {e.voice for e in events} == {0, 1}
+    assert next(e for e in events if e.voice == 1).notes[0].midi == 62
+    tied = [note for e in events for note in e.notes if note.midi == 77]
+    assert [t.tie_start for t in tied] == [True, False] and [t.tie_stop for t in tied] == [False, True]
+
+
+def test_slur_between_different_notes_is_not_a_tie():
+    score = build_score([page([staff(HEAD + [n("2", "C4", slur="slurStart"), n("2", "D4", slur="slurStop"), BAR])])])
+    assert not any(note.tie_start for e in score.parts[0].measures[0] for note in e.notes)
+
+
+def test_wrong_length_is_reported_and_no_note_is_lost():
+    score = build_score([page([staff(HEAD + WHOLE + [n("4", "C4")] * 5 + [BAR] + [n("4", "C4")] * 3 + [BAR])])])
+    assert [w["measure"] for w in score.warnings] == [2, 3]
+    assert sum(bool(e.notes) for e in score.parts[0].measures[1]) == 5
+    assert score.info[1].length == 5 and score.info[2].length == 4
+
+
+@pytest.mark.parametrize(
+    "marks, expected",
+    [
+        ("|: 0 1 :|", [0, 1, 0, 1]),
+        ("0 1 :| 2", [0, 1, 0, 1, 2]),
+        ("0 1v1 :| 2v2 3", [0, 1, 0, 2, 3]),
+        ("0 |: 1 :| |: 2 :|", [0, 1, 1, 2, 2]),
+        ("0 |: 1 2", [0, 1, 2]),
+    ],
+)
+def test_repeats(marks, expected):
+    info, start = [], False
+    for word in marks.split():
+        if word == "|:":
+            start = True
+        elif word == ":|":
+            info[-1].repeat_end = True
+        else:
+            info.append(MeasureInfo(repeat_start=start, volta=int(word.split("v")[1]) if "v" in word else 0))
+            start = False
+    assert playback_order(info) == expected
+
+
+def test_lyrics_text_round_trip():
+    score = build_score([page([staff(HEAD + [n("4", "C4")] * 4 + [BAR] + [n("4", "D4")] * 4 + [BAR])])])
+    notes = lyric_notes(score, 0, 0, 2)
+    text = "Co-me\u203fun man-_-to è _ di-"
+    assert text_to_lyrics(notes, 1, text) == 0
+    assert lyrics_to_text(notes, 1) == text
+    assert text_to_lyrics(notes, 1, "a " * 9) == 1
+
+
+def test_lyrics_go_under_the_nearest_notes():
+    tokens = HEAD + [n("4", "C4", x=200), n("4", "D4", x=400), n("4", "E4", x=600), n("4", "F4", x=800), BAR]
+    words = [
+        {"text": "gran-de", "score": 1, "row": 0, "x0": 180, "x1": 430, "y": 180, "h": 20},
+        {"text": "mare", "score": 1, "row": 0, "x0": 780, "x1": 830, "y": 180, "h": 20},
+    ]
+    score = build_score([page([staff(tokens)], words=words)])
+    assert lyrics_to_text(lyric_notes(score, 0, 0, 1), 1) == "gran-de _ mare"
+
+
+@pytest.mark.parametrize("word, expected", [("grande", "gran-de"), ("oscurità", "o-scu-ri-tà"), ("cielo", "cie-lo"), ("acqua", "ac-qua")])
+def test_hyphenation(word, expected):
+    assert "-".join(hyphenate(word)) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [("Bb", ("B", -1, "")), ("F#m7/C#", ("F", 1, "m7")), ("Cmaj7", ("C", 0, "maj7")), ("Rem", ("D", 0, "m")), ("1.C", ("C", 0, "")), ("Come", None), ("Amore", None), ("è", None)],
+)
+def test_chord_names(text, expected):
+    chord = parse_chord(text)
+    assert (chord and (chord["root"], chord["alter"], chord["kind"])) == expected
+
+
+def draw(dots, opened=(), muted=(), barre=None, cell=16):
+    image = np.full((260, 260), 235, np.uint8)
+    x0, y0 = 80, 90
+    for s in range(6):
+        cv2.line(image, (x0 + s * cell, y0), (x0 + s * cell, y0 + 4 * 20), 30, 1)
+    for f in range(5):
+        cv2.line(image, (x0, y0 + f * 20), (x0 + 5 * cell, y0 + f * 20), 30, 3 if f == 0 else 1)
+    for s, f in dots:
+        cv2.circle(image, (x0 + s * cell, y0 + f * 20 - 10), 5, 30, -1)
+    for s in opened:
+        cv2.circle(image, (x0 + s * cell, y0 - 9), 4, 30, 1, cv2.LINE_AA)
+    for s in muted:
+        x, y = x0 + s * cell, y0 - 9
+        cv2.line(image, (x - 4, y - 4), (x + 4, y + 4), 30, 2)
+        cv2.line(image, (x - 4, y + 4), (x + 4, y - 4), 30, 2)
+    if barre:
+        a, b = x0 + barre[0] * cell, x0 + barre[1] * cell
+        cv2.ellipse(image, ((a + b) // 2, y0 - 5), ((b - a) // 2, 8), 0, 180, 360, 30, 2)
+    return image
+
+
+@pytest.mark.parametrize("angle", [0, 3])
+def test_diagram_is_read_as_printed(angle):
+    image = draw([(1, 3), (2, 2), (4, 1)], opened=(3, 5), muted=(0,))
+    turn = cv2.getRotationMatrix2D((130, 130), angle, 1)
+    image = cv2.warpAffine(image, turn, (260, 260), borderValue=235)
+    (found,) = find_diagrams(image, 16)
+    assert found["dots"] == [[1, 3], [2, 2], [4, 1]]
+    assert (found["open"], found["muted"], found["barre"]) == ([3, 5], [0], None)
+    assert pitch_classes(found) == {0, 4, 7}
+
+
+def test_barre():
+    (found,) = find_diagrams(draw([(1, 1), (2, 3), (3, 3), (4, 3), (5, 1)], barre=(1, 5)), 16)
+    assert found["barre"] == [1, 5, 1] and found["muted"] == []
+
+
+DIAGRAM = {"frets": 4, "first_fret": 1, "dots": [[3, 2], [4, 3], [5, 1]], "open": [2], "muted": [], "barre": None}
+
+
+def guitar_page():
+    tokens = HEAD + [n("1", "D4", x=150), JOIN, r("4"), n("4", "A4", x=300), n("4", "D5", x=500), n("4", "F5", x=700), BAR]
+    chord = {"chord": parse_chord("Dm"), "text": "Dm", "x": 150, "y": 40, "diagram": DIAGRAM}
+    return page([staff(tokens)], chords=[chord], tempo=68.0)
+
+
+def test_tab_follows_the_chord_shape():
+    score = apply_choices([guitar_page()], Choices(tab_part=0))
+    tab = score.parts[1]
+    assert score.parts[0].name == "Chitarra"
+    placed = {note.midi: (note.string, note.fret) for e in tab.measures[0] for note in e.notes}
+    assert placed == {50: (2, 0), 57: (3, 2), 62: (4, 3), 65: (5, 1)}
+
+
+def test_tab_capo_and_unplayable_notes():
+    score = apply_choices([guitar_page()], Choices(tab_part=0, capo=2))
+    for note in (note for e in score.parts[1].measures[0] for note in e.notes):
+        assert (40, 45, 50, 55, 59, 64)[note.string] + 2 + note.fret == note.midi
+    score = apply_choices([guitar_page()], Choices(tab_part=0, parts=[{"octave": -3}]))
+    assert any("Tablatura" in w["text"] for w in score.warnings)
+
+
+def test_files(tmp_path):
+    score = apply_choices([guitar_page()], Choices(title="Prova & c.", tab_part=0))
+    files = write_all(score, tmp_path)
+    midi = mido.MidiFile(files["mid"])
+    played = [m.note for t in midi.tracks for m in t if m.type == "note_on"]
+    assert sorted(played) == [50, 57, 62, 65]  # la tablatura non raddoppia le note
+    assert [m.text for t in midi.tracks for m in t if m.type == "marker"] == ["Dm"]
+    assert ET.parse(files["musicxml"]).find(".//frame/frame-note/string").text == "4"
+    with zipfile.ZipFile(files["mscz"]) as archive:
+        root = ET.fromstring(archive.read("spartito.mscx"))
+    strings = root.findall(".//FretDiagram/fretDiagram/string")
+    assert [s.get("no") for s in strings] == ["2", "3", "4", "5"]  # nessuna X aggiunta
+    assert root.find(".//StaffType[@group='tablature']") is not None
+
+
+def test_grand_staff_and_triplets(tmp_path):
+    tokens = [sign("clef_G2", "upper"), JOIN, sign("clef_F4", "lower"), sign("timeSignature2/4")]
+    tokens += [n("12", "C5"), JOIN, n("2", "C3", position="lower"), n("12", "D5"), n("12", "E5"), n("4", "C5"), BAR]
+    score = apply_choices([page([staff(tokens, grand=True)])], Choices())
+    assert [p.clefs[0] for p in score.parts] == ["G2", "F4"]
+    assert [e.dur for e in score.parts[0].measures[0]] == [F(1, 3)] * 3 + [F(1)]
+    write_all(score, tmp_path)
+    assert describe(score)["parts"][1]["notes"] == 1

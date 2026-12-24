@@ -1,0 +1,120 @@
+"""Dalle pagine lette ai file finali, applicando le scelte dell'utente."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .midi import write_midi
+from .mscz import write_mscz
+from .musicxml import write_musicxml
+from .reader import parse_chord
+from .score import Score, build_score, chord_label, lyric_notes, lyrics_to_text, text_to_lyrics
+from .tab import make_tab, shift_octaves
+
+
+@dataclass
+class Choices:
+    title: str = ""
+    tempo: float | None = None
+    parts: list[dict] = field(default_factory=list)  # nome, programma, ottava per ogni parte
+    lyrics: list[dict] = field(default_factory=list)  # riga di sistema, strofa, testo
+    chords: list[str | None] = field(default_factory=list)  # nomi corretti, None = togli
+    tab_part: int | None = None
+    tuning: str = "standard"
+    capo: int = 0
+
+
+def systems_of(score: Score) -> list[tuple[int, int]]:
+    """(prima battuta, quante) di ogni sistema."""
+    result: list[list[int]] = []
+    for number, info in enumerate(score.info):
+        if not number or info.system != score.info[number - 1].system:
+            result.append([number, 0])
+        result[-1][1] += 1
+    return [tuple(r) for r in result]
+
+
+def describe(score: Score) -> dict:
+    """Riassunto per l'interfaccia: tutto quello che si può controllare o correggere."""
+    lyrics = []
+    if score.lyrics_part is not None:
+        for first, count in systems_of(score):
+            notes = lyric_notes(score, score.lyrics_part, first, count)
+            for verse in sorted({v for n in notes for v in n.lyrics}):
+                text = lyrics_to_text(notes, verse)
+                lyrics.append({"first": first, "count": count, "verse": verse, "text": text, "notes": len(notes)})
+    return {
+        "title": score.title,
+        "tempo": score.tempo,
+        "tempo_found": score.tempo_found,
+        "measures": [{"box": i.box, "time": i.time} for i in score.info],
+        "parts": [
+            {
+                "name": p.name,
+                "program": p.program,
+                "octave": p.transpose // 12,
+                "notes": sum(len(e.notes) for m in p.measures for e in m),
+                "low": min((n.midi for m in p.measures for e in m for n in e.notes), default=None),
+            }
+            for p in score.parts
+        ],
+        "chords": [
+            {"measure": c.measure + 1, "beat": f"{float(c.beat) + 1:g}", "name": chord_label(c.chord), "diagram": c.diagram}
+            for c in score.chords
+        ],
+        "lyrics": lyrics,
+        "warnings": score.warnings,
+    }
+
+
+def apply_choices(pages: list[dict], choices: Choices) -> Score:
+    score = build_score(pages, choices.title)
+    if choices.tempo:
+        score.tempo, score.tempo_found = choices.tempo, True
+    for part, wanted in zip(score.parts, choices.parts):
+        part.name = wanted.get("name") or part.name
+        part.program = int(wanted.get("program", part.program))
+        part.transpose = 12 * int(wanted.get("octave", part.transpose // 12))
+    if score.lyrics_part is not None:
+        for line in choices.lyrics:
+            notes = lyric_notes(score, score.lyrics_part, int(line["first"]), int(line["count"]))
+            extra = text_to_lyrics(notes, int(line["verse"]), line["text"])
+            if extra:
+                score.warn(int(line["first"]), f"Testo: {extra} sillabe in più rispetto alle note")
+    if choices.chords:
+        kept = []
+        for symbol, name in zip(score.chords, choices.chords):
+            if name is None:
+                continue
+            if name.strip() and name.strip() != chord_label(symbol.chord):
+                chord = parse_chord(name)
+                if chord is None:
+                    score.warn(symbol.measure, f"«{name}» non è un accordo che conosco: ho lasciato quello letto")
+                else:
+                    symbol.chord = chord
+            kept.append(symbol)
+        score.chords = kept
+    for part in score.parts:
+        if part.transpose:
+            shift_octaves(part, part.transpose)
+            swap = {("G2", -12): "G2_8vb", ("G2", 12): "G2_8va", ("F4", -12): "F4_8vb", ("F4", 12): "F4_8va",
+                    ("G2_8vb", 12): "G2", ("F4_8vb", 12): "F4", ("G2_8va", -12): "G2"}  # fmt: skip
+            # La chiave cambia insieme al suono, così le note restano sulle stesse righe
+            part.clefs = {m: swap.get((c, part.transpose), c) for m, c in part.clefs.items()}
+    if choices.tab_part is not None and 0 <= choices.tab_part < len(score.parts):
+        tab = make_tab(score, choices.tab_part, choices.tuning, choices.capo)
+        # Un doppio rigo resta unito: la tablatura va sotto entrambi
+        after = choices.tab_part + (2 if score.parts[choices.tab_part].brace_with_next else 1)
+        score.parts.insert(after, tab)
+    return score
+
+
+def write_all(score: Score, folder: Path, name: str = "spartito") -> dict[str, Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    writers = {"mid": write_midi, "mscz": write_mscz, "musicxml": write_musicxml}
+    files = {}
+    for suffix, write in writers.items():
+        files[suffix] = folder / f"{name}.{suffix}"
+        write(score, files[suffix])
+    return files

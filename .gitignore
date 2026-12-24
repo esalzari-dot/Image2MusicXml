@@ -1,0 +1,11 @@
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+# Spartiti personali e risultati: non vanno pubblicati
+lavori/
+*.mid
+*.mscz

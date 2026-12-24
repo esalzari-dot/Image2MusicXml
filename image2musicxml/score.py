@@ -1,0 +1,1001 @@
+"""Ricostruisce lo spartito dai simboli letti: parti, battute, voci, legature, testo, accordi."""
+
+from __future__ import annotations
+
+import itertools
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from fractions import Fraction as F
+
+from .reader import line_y, matches_diagram, parse_chord
+
+STEPS = "CDEFGAB"
+SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+LIFT = {"#": 1, "##": 2, "b": -1, "bb": -2}
+ELISION = "\u203f"
+
+
+@dataclass
+class Note:
+    step: str
+    octave: int  # suono reale, non scrittura
+    alter: int = 0
+    tie_start: bool = False
+    tie_stop: bool = False
+    string: int | None = None  # 0 = corda più grave
+    fret: int | None = None
+
+    @property
+    def midi(self) -> int:
+        return SEMITONES[self.step] + self.alter + 12 * (self.octave + 1)
+
+
+@dataclass
+class Event:
+    onset: F  # in quarti dall'inizio della battuta
+    dur: F
+    base: F  # valore scritto senza punti né terzine, in quarti
+    dots: int = 0
+    actual: int = 1
+    normal: int = 1
+    notes: list[Note] = field(default_factory=list)  # vuota = pausa
+    voice: int = 0
+    grace: bool = False
+    hidden: bool = False
+    x: float | None = None
+    lyrics: dict[int, tuple[str, str]] = field(default_factory=dict)  # strofa -> (posizione, sillaba)
+
+    @property
+    def is_attack(self) -> bool:
+        return bool(self.notes) and not self.grace and not all(n.tie_stop for n in self.notes)
+
+
+@dataclass
+class MeasureInfo:
+    length: F = F(4)
+    time: tuple[int, int] = (4, 4)
+    show_time: bool = False
+    key: int = 0
+    show_key: bool = False
+    repeat_start: bool = False
+    repeat_end: bool = False
+    volta: int = 0
+    system: int = 0
+    box: list[float] | None = None  # pagina, x0, y0, x1, y1
+
+
+@dataclass
+class Part:
+    name: str
+    measures: list[list[Event]] = field(default_factory=list)
+    clefs: dict[int, str] = field(default_factory=dict)
+    program: int = 0
+    brace_with_next: bool = False
+    tab: bool = False
+    tuning: tuple[int, ...] = ()
+    capo: int = 0
+    silent: bool = False
+    transpose: int = 0
+
+
+@dataclass
+class ChordSymbol:
+    measure: int
+    beat: F
+    chord: dict | None
+    diagram: dict | None = None
+    text: str = ""
+
+
+@dataclass
+class Score:
+    title: str = ""
+    tempo: float = 100.0
+    tempo_found: bool = False
+    info: list[MeasureInfo] = field(default_factory=list)
+    parts: list[Part] = field(default_factory=list)
+    chords: list[ChordSymbol] = field(default_factory=list)
+    lyrics_part: int | None = None
+    warnings: list[dict] = field(default_factory=list)
+
+    def warn(self, measure: int | None, text: str) -> None:
+        self.warnings.append({"measure": None if measure is None else measure + 1, "text": text})
+
+
+# --- dai simboli alle battute ---------------------------------------------------------------
+
+
+def _duration(rhythm: str) -> tuple[F, F, int, int, int, bool]:
+    """'note_12.' -> (durata, valore base, punti, terzina attuali, terzina normali, abbellimento)."""
+    kern = rhythm.split("_", 1)[1]
+    grace = "G" in kern
+    dots = kern.count(".")
+    number = int(re.match(r"\d+", kern)[0])
+    if number == 0:
+        base, actual, normal = F(8), 1, 1
+    else:
+        power = 1
+        while power * 2 <= number:
+            power *= 2
+        ratio = F(number, power)
+        base, actual, normal = F(4, power), ratio.numerator, ratio.denominator
+    dur = base * (2 - F(1, 2**dots)) * normal / actual
+    return (F(0) if grace else dur), base, dots, actual, normal, grace
+
+
+@dataclass
+class _Measure:
+    groups: list[list[list]] = field(default_factory=list)
+    clefs: list[tuple[int, str]] = field(default_factory=list)  # mano, chiave
+    key: int | None = None
+    time: tuple[int, int] | None = None
+    repeat_start: bool = False
+    repeat_end: bool = False
+    volta: str = ""
+    rests: int = 0  # pausa di più battute
+
+
+def _hand(token: list) -> int:
+    return 1 if str(token[5]).startswith("lower") else 0
+
+
+def _split_measures(tokens: list[list]) -> list[_Measure]:
+    result = [_Measure()]
+    joined = False
+    for token in tokens:
+        rhythm = token[0]
+        current = result[-1]
+        if rhythm == "chord":
+            joined = True
+            continue
+        if rhythm.startswith(("note_", "rest_", "measureRest")):
+            if re.fullmatch(r"rest_\d+m", rhythm):
+                current.rests = int(rhythm[5:-1])
+            elif joined and current.groups:
+                current.groups[-1].append(token)
+            else:
+                current.groups.append([token])
+        elif rhythm.startswith("clef"):
+            current.clefs.append((_hand(token), rhythm[5:]))
+        elif rhythm.startswith("keySignature"):
+            current.key = int(rhythm.split("_")[1])
+        elif rhythm.startswith("timeSignature"):
+            match = re.search(r"(\d*)/(\d+)", rhythm)
+            if match:
+                current.time = (int(match[1] or 0), int(match[2]))
+        elif rhythm.startswith("octaveShift"):
+            current.groups.append([token])
+        elif rhythm.startswith("volta"):
+            if rhythm == "voltaStart":
+                current.volta = "start"
+        elif "barline" in rhythm or rhythm.startswith("repeat"):
+            empty = not current.groups and not current.rests
+            if rhythm == "repeatStart":
+                if empty:
+                    current.repeat_start = True
+                else:
+                    result.append(_Measure(repeat_start=True))
+            else:
+                target = current
+                if empty and len(result) > 1:
+                    target = result[-2]  # segno ripetuto a inizio riga: vale per la battuta prima
+                if rhythm.startswith("repeatEnd"):
+                    target.repeat_end = True
+                if target is current and not empty:
+                    result.append(_Measure())
+                if rhythm == "repeatEndStart":
+                    result[-1].repeat_start = True
+        joined = False
+    if not result[-1].groups and not result[-1].rests:
+        tail = result.pop()
+        if result and tail.volta:
+            result[-1].volta = result[-1].volta or tail.volta
+    expanded = []
+    for m in result:
+        expanded.append(m)
+        expanded.extend(_Measure() for _ in range(m.rests - 1))
+    return expanded
+
+
+class _StaffReader:
+    """Tiene chiavi e segni di ottava, che restano validi da una battuta all'altra."""
+
+    def __init__(self) -> None:
+        self.clef_octave = {0: 0, 1: 0}
+        self.shift = {0: 0, 1: 0}
+
+    def events(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F]:
+        for hand, clef in measure.clefs:
+            self.clef_octave[hand] = -1 if clef.endswith("8vb") else 1 if clef.endswith("8va") else 0
+        # Con più voci la nota dopo può partire quando finisce la più corta ancora in corso,
+        # oppure subito dopo la più corta del gruppo: si tiene la lettura che riempie la battuta.
+        readings = []
+        for rule in ("ends", "shortest"):
+            saved = dict(self.shift)
+            result = self._layout(measure, nominal, rule)
+            readings.append((abs(result[1] - nominal), len(readings), result, dict(self.shift)))
+            self.shift = saved
+        _, _, result, self.shift = min(readings, key=lambda r: r[:2])
+        return result
+
+    def _layout(self, measure: _Measure, nominal: F, rule: str) -> tuple[dict[int, list[Event]], F]:
+        hands: dict[int, list[Event]] = {0: [], 1: []}
+        now = F(0)
+        ends: list[F] = []
+        for group in measure.groups:
+            if group[0][0].startswith("octaveShift"):
+                kind = group[0][0]
+                self.shift[_hand(group[0])] = {"octaveShift_8va": 1, "octaveShift_8vb": -1}.get(kind, 0)
+                continue
+            merged: dict[tuple, Event] = {}
+            for token in group:
+                rhythm, pitch = token[0], token[1]
+                hand = _hand(token)
+                if rhythm == "measureRest":
+                    values = (nominal, F(4), 0, 1, 1, False)
+                else:
+                    values = _duration(rhythm)
+                    alone = len(measure.groups) == 1 and len([t for t in group if _hand(t) == hand]) == 1
+                    if rhythm == "rest_1" and alone:
+                        values = (nominal, F(4), 0, 1, 1, False)
+                dur, base, dots, actual, normal, grace = values
+                is_note = rhythm.startswith("note")
+                if is_note and not re.fullmatch(r"[A-G]\d", str(pitch)):
+                    continue  # testa di nota senza altezza leggibile
+                key = (hand, dur, base, dots, actual, grace, is_note)
+                event = merged.get(key)
+                if event is None:
+                    event = Event(now, dur, base, dots, actual, normal, grace=grace, x=token[6])
+                    merged[key] = event
+                    hands[hand].append(event)
+                if is_note:
+                    octave = int(pitch[1]) + self.clef_octave[hand] + self.shift[hand]
+                    slur = str(token[4])
+                    note = Note(pitch[0], octave, LIFT.get(token[2], 0), "slurStart" in slur, "slurStop" in slur)
+                    if all(n.midi != note.midi for n in event.notes):
+                        event.notes.append(note)
+            for event in merged.values():
+                event.notes.sort(key=lambda n: n.midi)
+            durations = [e.dur for e in merged.values() if not e.grace]
+            if not durations:
+                continue
+            ends = [e for e in ends if e > now] + [now + d for d in durations]
+            now = min(ends) if rule == "ends" else now + min(durations)
+        total = max([e.onset + e.dur for events in hands.values() for e in events] or [F(0)])
+        return hands, total
+
+
+def _assign_voices(events: list[Event]) -> None:
+    """La prima voce libera, partendo dalle note più corte: quelle lunghe finiscono nella seconda."""
+    free: list[F] = []
+    for onset, group in itertools.groupby(sorted(events, key=lambda e: (e.onset, not e.grace, e.dur)), lambda e: e.onset):
+        used = set()
+        for event in group:
+            if event.grace:
+                continue
+            voice = next((v for v, end in enumerate(free) if end <= onset and v not in used), None)
+            if voice is None:
+                free.append(F(0))
+                voice = len(free) - 1
+            used.add(voice)
+            event.voice = voice
+            free[voice] = onset + event.dur
+
+
+# --- dai sistemi alle parti -------------------------------------------------------------------
+
+
+def _is_phantom(staff: dict, usual_contrast: float) -> bool:
+    notes = [t for t in staff["tokens"] if t[0].startswith("note")]
+    pitched = [t for t in notes if re.fullmatch(r"[A-G]\d", str(t[1]))]
+    if staff.get("contrast", 1) < 0.35 * usual_contrast:
+        return True
+    return bool(notes) and not pitched
+
+
+def _signature(staff: dict) -> dict:
+    clefs = [t[0][5:] for t in staff["tokens"] if t[0].startswith("clef")]
+    pitches = [STEPS.index(t[1][0]) + 7 * int(t[1][1]) for t in staff["tokens"] if re.fullmatch(r"[A-G]\d", str(t[1]))]
+    return {
+        "grand": staff["grand"],
+        "clef": clefs[0] if clefs else "",
+        "pitch": sum(pitches) / len(pitches) if pitches else None,
+    }
+
+
+def _slots(staves: list[dict], layout: list[dict]) -> tuple[int, ...]:
+    """A quali parti corrispondono i pentagrammi di un sistema che ne mostra di meno."""
+    own = [_signature(s) for s in staves]
+
+    def cost(slots: tuple[int, ...]) -> float:
+        total = 0.0
+        for a, slot in zip(own, slots):
+            b = layout[slot]
+            total += 100 * (a["grand"] != b["grand"]) + 5 * (a["clef"] != b["clef"])
+            if a["pitch"] is not None and b["pitch"] is not None:
+                total += abs(a["pitch"] - b["pitch"]) / 7
+            total -= 0.01 * slot
+        return total
+
+    return min(itertools.combinations(range(len(layout)), len(own)), key=cost)
+
+
+def _align_heads(staff: dict, events: list[tuple[Event, str]]) -> None:
+    """Corregge la posizione orizzontale delle note usando le teste trovate nell'immagine.
+
+    Le posizioni dei simboli vengono dall'attenzione del modello e sono approssimative;
+    le teste sono precise ma senza ordine musicale. Si abbinano mantenendo l'ordine.
+    """
+    unit = staff["unit"]
+    columns: list[list[list[float]]] = []
+    for head in sorted(staff["heads"]):
+        if columns and head[0] - columns[-1][-1][0] < 0.6 * unit:
+            columns[-1].append(head)
+        else:
+            columns.append([head])
+    targets = [(e, top) for e, top in events if e.notes and not e.grace]
+    onsets: list[list] = []
+    for event, key in targets:
+        if onsets and onsets[-1][0] == key:
+            onsets[-1][1].append(event)
+        else:
+            onsets.append([key, [event]])
+    if not onsets or not columns:
+        return
+    grand = len(staff["grid"][0][1]) > 5
+    clef = {"G2": 30, "G2_8vb": 30, "F4": 18, "C3": 24, "C4": 22}.get(_signature(staff)["clef"], 30)
+
+    def height(event: Event) -> float | None:
+        if grand:
+            return None
+        octave_shift = -1 if _signature(staff)["clef"].endswith("8vb") else 0
+        note = event.notes[-1]
+        return STEPS.index(note.step) + 7 * (note.octave - octave_shift) - clef  # 0 = riga in basso
+
+    skip_onset, skip_column = 2.5, 1.0
+    n, m = len(onsets), len(columns)
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    back = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if i == j == 0:
+                continue
+            options = []
+            if i:
+                options.append((best[i - 1][j] + skip_onset, 1))
+            if j:
+                options.append((best[i][j - 1] + skip_column, 2))
+            if i and j:
+                group, column = onsets[i - 1][1], columns[j - 1]
+                x = column[0][0]
+                guess = next((e.x for e in group if e.x is not None), x)
+                price = min(1.0, abs(guess - x) / (8 * unit))
+                heights = [h for h in (height(e) for e in group) if h is not None]
+                if heights:
+                    seen = [(line_y(staff, x, -1) - y) / (unit / 2) for _, y in column]
+                    price += min(3.0, min(abs(h - s) for h in heights for s in seen))
+                options.append((best[i - 1][j - 1] + price, 3))
+            best[i][j], back[i][j] = min(options)
+    i, j = n, m
+    placed: dict[int, float] = {}
+    while i or j:
+        move = back[i][j]
+        if move == 3:
+            i, j = i - 1, j - 1
+            placed[i] = columns[j][0][0]
+        elif move == 1:
+            i -= 1
+        else:
+            j -= 1
+    known = sorted(placed)
+    for i, (_, group) in enumerate(onsets):
+        if i in placed:
+            x = placed[i]
+        else:
+            left = [k for k in known if k < i]
+            right = [k for k in known if k > i]
+            if not left or not right:
+                continue
+            a, b = left[-1], right[0]
+            x = placed[a] + (placed[b] - placed[a]) * (i - a) / (b - a)
+        for event in group:
+            event.x = x
+
+
+def _fit_ties(part: Part) -> None:
+    """Le legature fra note uguali e consecutive sono di valore; le altre sono di frase."""
+    for events in part.measures:
+        for e in events:
+            if e.grace:
+                for n in e.notes:
+                    n.tie_start = n.tie_stop = False
+    flat = [(m, e) for m, events in enumerate(part.measures) for e in events if e.notes and not e.grace]
+    flat.sort(key=lambda p: (p[0], p[1].onset))
+    open_notes: list[tuple[int, F, Note, bool]] = []  # battuta, fine, nota, legata
+    lengths: dict[int, F] = {}
+    for m, e in flat:
+        group_start = any(n.tie_start for n in e.notes)
+        group_stop = any(n.tie_stop for n in e.notes)
+        for n in e.notes:
+            n.tie_stop = False
+        still = []
+        for om, end, note, wants in open_notes:
+            length = lengths.get(om)
+            position = end if om == m else (end - length if length is not None and om == m - 1 else None)
+            if position is None or position < e.onset:
+                continue
+            target = next((n for n in e.notes if n.midi == note.midi), None)
+            if position == e.onset and wants and group_stop and target is not None:
+                note.tie_start = True
+                target.tie_stop = True
+            elif position > e.onset:
+                still.append((om, end, note, wants))
+        open_notes = still
+        for n in e.notes:
+            n.tie_start = False
+            open_notes.append((m, e.onset + e.dur, n, group_start))
+        lengths.setdefault(m, max(x.onset + x.dur for x in part.measures[m]))
+
+
+def _nominal(time: tuple[int, int]) -> F:
+    return F(time[0] * 4, time[1])
+
+
+def build_score(pages: list[dict], title: str = "") -> Score:
+    """Mette insieme tutte le pagine in un unico spartito."""
+    score = Score(title=title)
+    tempos = [p["tempo"] for p in pages if p.get("tempo")]
+    if tempos:
+        score.tempo, score.tempo_found = tempos[0], True
+
+    contrasts = sorted(s.get("contrast", 1) for p in pages for r in p["systems"] for s in r["staves"])
+    usual = contrasts[len(contrasts) // 2] if contrasts else 1
+    systems = []
+    for page_no, page in enumerate(pages):
+        for row in page["systems"]:
+            staves = [s for s in row["staves"] if not _is_phantom(s, usual)]
+            if staves:
+                systems.append((page_no, staves))
+    if not systems:
+        score.warn(None, "Non ho trovato pentagrammi leggibili")
+        return score
+
+    # Le parti sono quelle del sistema più completo
+    biggest = max(systems, key=lambda s: (len(s[1]), sum(len(x["tokens"]) for x in s[1])))[1]
+    layout = [_signature(s) for s in biggest]
+    offsets = []  # prima parte di ogni pentagramma (un doppio rigo vale due parti)
+    for signature in layout:
+        offsets.append(len(score.parts))
+        if signature["grand"]:
+            score.parts.append(Part("Pianoforte", brace_with_next=True))
+            score.parts.append(Part("Pianoforte (mano sinistra)"))
+        else:
+            score.parts.append(Part("Strumento"))
+
+    readers = [_StaffReader() for _ in layout]
+    time: tuple[int, int] | None = None
+    key = 0
+    volta = 0
+    last_volta = -9
+    placed_systems = []
+    guessed = _guess_time(systems)
+    for system_no, (page_no, staves) in enumerate(systems):
+        slots = _slots(staves, layout) if len(staves) < len(layout) else tuple(range(len(layout)))
+        split = {slot: _split_measures(staff["tokens"]) for slot, staff in zip(slots, staves)}
+        counts = Counter(len(m) for m in split.values())
+        count = max(counts, key=lambda c: (counts[c], c))
+        first = len(score.info)
+        if len(counts) > 1:
+            count = max(counts)
+            score.warn(first, "I pentagrammi di questo sistema hanno un numero di battute diverso: controlla le stanghette")
+        aligned: dict[int, list] = {slot: [] for slot in slots}
+        bars = _bar_positions(staves, count)
+        for i in range(count):
+            here = [m[i] for m in split.values() if i < len(m)]
+            info = MeasureInfo(system=system_no)
+            times = [m.time for m in here if m.time]
+            if times:
+                beats, unit = Counter(times).most_common(1)[0][0]
+                new = (beats or (guessed[0] if guessed[1] == unit else unit), unit)
+                info.show_time = new != time
+                time = new
+            elif time is None:
+                time = guessed
+                info.show_time = True
+                score.warn(first, f"Tempo della battuta non leggibile: ho supposto {time[0]}/{time[1]}")
+            keys = [m.key for m in here if m.key is not None]
+            if keys:
+                new_key = Counter(keys).most_common(1)[0][0]
+                info.show_key = new_key != key or not score.info
+                key = new_key
+            info.time, info.key = time, key
+            info.repeat_start = any(m.repeat_start for m in here)
+            info.repeat_end = any(m.repeat_end for m in here)
+            number = len(score.info)
+            if any(m.volta == "start" for m in here):
+                volta = volta + 1 if last_volta == number - 1 else 1
+                info.volta, last_volta = volta, number
+            elif last_volta == number - 1 and score.info and not score.info[-1].repeat_end and volta == 1:
+                info.volta, last_volta = volta, number  # la prima volta dura fino al ritornello
+            nominal = _nominal(time)
+            totals = []
+            for part in score.parts:
+                part.measures.append([])
+            for slot, measures in split.items():
+                measure = measures[i] if i < len(measures) else _Measure()
+                hands, total = readers[slot].events(measure, nominal)
+                if measure.groups:
+                    totals.append(total)
+                for hand, events in hands.items():
+                    if hand and not layout[slot]["grand"]:
+                        continue
+                    index = offsets[slot] + hand
+                    score.parts[index].measures[-1] = events
+                    _assign_voices(events)
+                    aligned[slot].extend((e, (i, e.onset)) for e in events)
+                for hand, clef in measure.clefs:
+                    if hand and not layout[slot]["grand"]:
+                        continue
+                    part = score.parts[offsets[slot] + hand]
+                    current = part.clefs[max(part.clefs)] if part.clefs else None
+                    if clef != current:
+                        part.clefs[number] = clef
+            info.length = _measure_length(score, number, nominal, totals)
+            top, bottom = staves[0], staves[-1]
+            x0, x1 = bars[i], bars[i + 1]
+            info.box = [page_no, x0, line_y(top, x0, 0) - 6 * top["unit"], x1, line_y(bottom, x1, -1) + 6 * bottom["unit"]]
+            score.info.append(info)
+        for slot, staff in zip(slots, staves):
+            ordered = sorted(aligned[slot], key=lambda p: p[1])
+            _align_heads(staff, ordered)
+        placed_systems.append((page_no, staves, slots, first, count))
+
+    for part in score.parts:
+        # Se la parte compare solo più avanti, la sua chiave vale dall'inizio
+        if 0 not in part.clefs:
+            first_shown = min(part.clefs, default=None)
+            part.clefs[0] = "G2" if first_shown is None else part.clefs.pop(first_shown)
+        _pad(part, score.info)
+        _fit_ties(part)
+    _place_lyrics(score, pages, placed_systems, offsets)
+    _place_chords(score, pages, placed_systems, offsets)
+    _name_parts(score, layout, offsets)
+    return score
+
+
+def _guess_time(systems: list) -> tuple[int, int]:
+    """Il tempo più plausibile guardando quanto durano le battute."""
+    totals: Counter = Counter()
+    for _, staves in systems:
+        for staff in staves:
+            reader = _StaffReader()
+            for measure in _split_measures(staff["tokens"]):
+                if len(measure.groups) > 1:
+                    totals[reader.events(measure, F(4))[1]] += 1
+    if not totals:
+        return (4, 4)
+    length = totals.most_common(1)[0][0]
+    for unit in (4, 8, 16):
+        beats = length * unit / 4
+        if beats.denominator == 1 and 0 < beats <= 16:
+            return (int(beats), unit)
+    return (4, 4)
+
+
+def _bar_positions(staves: list[dict], count: int) -> list[float]:
+    x0, x1 = staves[0]["grid"][0][0], staves[0]["grid"][-1][0]
+    best = None
+    for staff in staves:
+        found = [t[6] for t in staff["tokens"] if ("barline" in t[0] or t[0].startswith("repeat")) and t[6] is not None]
+        inner = [x for x in found if x0 + 3 * staff["unit"] < x < x1 - 3 * staff["unit"]]
+        if len(inner) == count - 1 and inner == sorted(inner):
+            best = inner
+            break
+    if best is None:
+        best = [x0 + (x1 - x0) * i / count for i in range(1, count)]
+    return [x0, *best, x1]
+
+
+def _measure_length(score: Score, number: int, nominal: F, totals: list[F]) -> F:
+    """Una battuta che non torna viene segnalata; nessuna nota viene mai buttata via."""
+    if not totals or all(t == nominal for t in totals):
+        return nominal
+    longest = max(totals)
+    if longest > nominal:
+        score.warn(number, f"Dura {_beats(longest)} quarti invece di {_beats(nominal)}: controlla i valori delle note")
+        return longest
+    if longest < nominal and number == 0:
+        return longest  # battuta in levare
+    if longest < nominal and len(set(totals)) == 1 and score.info and (score.info[-1].repeat_end or longest + score.info[0].length == nominal):
+        return longest
+    if longest < nominal:
+        score.warn(number, f"Dura {_beats(longest)} quarti invece di {_beats(nominal)}: può mancare qualcosa, ho aggiunto una pausa")
+    else:
+        score.warn(number, "In un pentagramma le note non riempiono la battuta: ho aggiunto una pausa")
+    return nominal
+
+
+def _beats(value: F) -> str:
+    return str(value.numerator) if value.denominator == 1 else f"{float(value):.2f}".rstrip("0").replace(".", ",")
+
+
+def rest_pieces(length: F) -> list[tuple[F, F, int]]:
+    """Divide una durata in pause scrivibili: (durata, valore base, punti)."""
+    pieces = []
+    for base in (F(4), F(2), F(1), F(1, 2), F(1, 4), F(1, 8), F(1, 16), F(1, 32)):
+        while length >= base:
+            pieces.append((base, base, 0))
+            length -= base
+    return pieces
+
+
+def _close_tuplets(events: list[Event]) -> list[Event]:
+    """Completa con una pausa un gruppo irregolare rimasto a metà, altrimenti non è scrivibile."""
+    result: list[Event] = []
+    pending: list[Event] = []
+
+    def total() -> F:
+        return sum((e.dur for e in pending), F(0))
+
+    def complete() -> None:
+        value = total()
+        if value and value.denominator & (value.denominator - 1):
+            last = pending[-1]
+            unit = last.base * last.normal / last.actual
+            for _ in range(8):
+                value = total()
+                if not value.denominator & (value.denominator - 1):
+                    break
+                onset = pending[-1].onset + pending[-1].dur
+                rest = Event(onset, unit, last.base, 0, last.actual, last.normal, voice=last.voice)
+                pending.append(rest)
+                result.append(rest)
+
+    for event in events:
+        if event.grace:
+            result.append(event)
+            continue
+        if pending and (event.actual != pending[-1].actual or event.onset != pending[-1].onset + pending[-1].dur):
+            complete()
+            pending = []
+        if event.actual != 1:
+            pending.append(event)
+        result.append(event)
+        if pending and not total().denominator & (total().denominator - 1):
+            pending = []
+    if pending:
+        complete()
+    return result
+
+
+def _pad(part: Part, info: list[MeasureInfo]) -> None:
+    """Riempie di pause ogni voce, in modo che ogni battuta sia completa."""
+    for number, events in enumerate(part.measures):
+        length = info[number].length
+        voices = sorted({e.voice for e in events}) or [0]
+        result: list[Event] = []
+        for voice in voices:
+            own = _close_tuplets(sorted([e for e in events if e.voice == voice], key=lambda e: (e.onset, not e.grace)))
+            now = F(0)
+            for event in own:
+                if event.onset > now:
+                    result += _rests(now, event.onset, voice)
+                result.append(event)
+                now = max(now, event.onset + event.dur)
+            if now < length:
+                result += _rests(now, length, voice)
+            info[number].length = max(length, now)
+        part.measures[number] = result
+
+
+def _rests(start: F, end: F, voice: int) -> list[Event]:
+    result = []
+    for dur, base, dots in reversed(rest_pieces(end - start)):
+        result.append(Event(start, dur, base, dots, voice=voice, hidden=voice > 0))
+        start += dur
+    return result
+
+
+# --- testo --------------------------------------------------------------------------------------
+
+_NOT_LYRICS = re.compile(
+    r"^(©|\d+|[mpf]{1,4}|s?fz|cresc\.?|dim\.?|rit\.?|rall\.?|a tempo|[A-Z]\.|L\.? ?H\.?|R\.? ?H\.?|all|rights|reserved\.?|"
+    r"copyright|international|secured\.?|srl|D\.?[CS]\.?|fine|coda|=.*|.*=\s*\d+)$",
+    re.I,
+)
+
+
+def _syllables(words: list[dict]) -> list[dict]:
+    """Divide una riga di testo in sillabe con la loro posizione."""
+    out: list[dict] = []
+    hyphen = False
+    for word in sorted(words, key=lambda w: w["x0"]):
+        text = word["text"].replace("—", "-").replace("–", "-")
+        step = (word["x1"] - word["x0"]) / max(1, len(text))
+        core = text.rstrip("_ ")
+        start = None
+        buffer = ""
+        for i, char in enumerate(core + " "):
+            if char in "- ":
+                if buffer:
+                    left, right = word["x0"] + step * start, word["x0"] + step * i
+                    out.append({"text": buffer.replace("_", ELISION), "x": (left + right) / 2, "x0": left, "x1": right, "after": hyphen, "before": False})
+                    hyphen = False
+                    buffer = ""
+                if char == "-":
+                    if out:
+                        out[-1]["before"] = True
+                    hyphen = True
+                start = None
+            else:
+                if start is None:
+                    start = i
+                buffer += char
+    return [s for s in out if re.search(r"[^\W\d_]", s["text"])]
+
+
+_VOWELS = "aeiouàèéìíòóùú"
+
+
+def hyphenate(word: str) -> list[str]:
+    """Sillabazione italiana: basta a dividere una parola stampata senza trattini."""
+    low = word.lower()
+    cuts = []
+    i = 0
+    while i < len(low):
+        if low[i] not in _VOWELS:
+            i += 1
+            continue
+        j = i + 1
+        while j < len(low) and low[j] not in _VOWELS:
+            j += 1
+        cluster = low[i + 1 : j]
+        if j >= len(low):
+            break
+        if not cluster:
+            # Iato solo fra vocali forti; con i/u non accentate è un dittongo
+            if low[i] in "aeoàèéòó" and low[j] in "aeoàèéòó" or low[i] in "ìíùú":
+                cuts.append(j)
+        elif len(cluster) == 1 or cluster in ("ch", "gh", "gn", "gl", "sc") or cluster[0] == "s" and cluster[1:2] != "s":
+            cuts.append(i + 1)
+        elif cluster[0] not in "lmnrs" and cluster[1] in "lr" and cluster[0] != cluster[1]:
+            cuts.append(i + 1)
+        else:
+            cuts.append(i + 2)
+        i = j
+    pieces, last = [], 0
+    for cut in cuts:
+        pieces.append(word[last:cut])
+        last = cut
+    return pieces + [word[last:]]
+
+
+def _split_wide_words(syllables: list[dict], notes: list[Event], unit: float) -> list[dict]:
+    """Una parola intera stampata sotto più note va sillabata: i trattini erano troppo stretti per l'OCR."""
+    result = []
+    for syllable in syllables:
+        under = [n for n in notes if n.x is not None and syllable["x0"] - 0.7 * unit <= n.x <= syllable["x1"] - 0.3 * unit]
+        pieces = hyphenate(syllable["text"])
+        if len(under) < 2 or len(pieces) < 2:
+            result.append(syllable)
+            continue
+        while len(pieces) > len(under):
+            pieces[-2:] = [pieces[-2] + pieces[-1]]
+        width = syllable["x1"] - syllable["x0"]
+        total, at = len(syllable["text"]), 0
+        for i, piece in enumerate(pieces):
+            x0 = syllable["x0"] + width * at / total
+            x1 = x0 + width * len(piece) / total
+            result.append(
+                {
+                    "text": piece,
+                    "x": (x0 + x1) / 2,
+                    "x0": x0,
+                    "x1": x1,
+                    "after": syllable["after"] if i == 0 else True,
+                    "before": syllable["before"] if i == len(pieces) - 1 else True,
+                }
+            )
+            at += len(piece)
+    return result
+
+
+def _position(syllable: dict) -> str:
+    return {(False, False): "single", (False, True): "begin", (True, True): "middle", (True, False): "end"}[
+        (syllable["after"], syllable["before"])
+    ]
+
+
+def _match(syllables: list[dict], notes: list[Event], unit: float) -> None:
+    """Assegna ogni sillaba a una nota, nell'ordine, scegliendo le più vicine."""
+    n, m = len(syllables), len(notes)
+    if not n or not m:
+        return
+    infinity = float("inf")
+    cost = [[infinity] * (m + 1) for _ in range(n + 1)]
+    cost[0] = [0.0] * (m + 1)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            x = notes[j - 1].x
+            # Le parole lunghe sono centrate sulla nota, quelle legate partono dalla nota
+            near = min(abs(syllables[i - 1]["x"] - x), abs(syllables[i - 1]["x0"] + unit / 2 - x)) if x is not None else 4 * unit
+            cost[i][j] = min(cost[i][j - 1], cost[i - 1][j - 1] + near)
+    if n > m:  # più sillabe che note: le ultime si uniscono
+        for extra in syllables[m:]:
+            syllables[m - 1]["text"] += " " + extra["text"]
+        del syllables[m:]
+        return _match(syllables, notes, unit)
+    j = m
+    for i in range(n, 0, -1):
+        while j > i and cost[i][j - 1] <= cost[i][j]:
+            j -= 1
+        syllables[i - 1]["note"] = j - 1
+        j -= 1
+
+
+def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[int]) -> None:
+    rows: dict[int, list] = {}
+    for system_no, (page_no, staves, slots, first, count) in enumerate(systems):
+        words = pages[page_no]["words"]
+        for position, (staff, slot) in enumerate(zip(staves, slots)):
+            unit = staff["unit"]
+            following = staves[position + 1] if position + 1 < len(staves) else None
+            near = []
+            for word in words:
+                x = (word["x0"] + word["x1"]) / 2
+                if not staff["grid"][0][0] - 2 * unit <= x <= staff["grid"][-1][0] + 2 * unit:
+                    continue
+                below = (word["y"] - line_y(staff, x, -1)) / unit
+                limit = (line_y(following, x, 0) - line_y(staff, x, -1)) / unit if following else 11
+                if not 0.8 < below < min(limit - 0.3, 14) or _NOT_LYRICS.match(word["text"].strip()):
+                    continue
+                near.append((below, word))
+            if not near:
+                continue
+            # Le strofe stanno su righe diverse, a distanza circa costante dal pentagramma
+            near.sort(key=lambda p: p[0])
+            lines: list[list] = [[near[0]]]
+            for item in near[1:]:
+                if item[0] - sum(p[0] for p in lines[-1]) / len(lines[-1]) > 1.6:
+                    lines.append([])
+                lines[-1].append(item)
+            for line in lines:
+                line_words = [w for _, w in line]
+                if all(parse_chord(w["text"]) for w in line_words):
+                    continue
+                rows.setdefault(offsets[slot], []).append((system_no, line_words, first, count, unit))
+    if not rows:
+        return
+    weight = {p: sum(len(w["text"]) for _, ws, *_ in r for w in ws) for p, r in rows.items()}
+    part_no = max(weight, key=weight.get)
+    if weight[part_no] < 6:
+        return
+    score.lyrics_part = part_no
+    verse = 0
+    last_system = None
+    for system_no, words, first, count, unit in rows[part_no]:
+        verse = verse + 1 if system_no == last_system else 1
+        last_system = system_no
+        syllables = _syllables(words)
+        notes = lyric_notes(score, part_no, first, count)
+        syllables = _split_wide_words(syllables, notes, unit)
+        _match(syllables, notes, unit)
+        used = {s["note"]: s for s in syllables if "note" in s}
+        for index, syllable in used.items():
+            text = syllable["text"]
+            # Un punto prima di una nota senza sillaba è l'inizio della linea di prolungamento
+            held = any(n.tie_start for n in notes[index].notes)
+            if text.endswith(".") and (held or (index + 1 < len(notes) and index + 1 not in used)):
+                text = text.rstrip(".")
+            notes[index].lyrics[verse] = (_position(syllable), text)
+
+
+def lyric_notes(score: Score, part_no: int, first: int, count: int) -> list[Event]:
+    """Le note che possono avere una sillaba: quelle attaccate, una per istante."""
+    notes = []
+    for number in range(first, first + count):
+        seen = set()
+        for event in sorted(score.parts[part_no].measures[number], key=lambda e: (e.onset, e.voice)):
+            if event.is_attack and event.onset not in seen:
+                seen.add(event.onset)
+                notes.append(event)
+    return notes
+
+
+def lyrics_to_text(notes: list[Event], verse: int) -> str:
+    """Testo modificabile: una sillaba per nota, '_' = nota senza sillaba."""
+    out = ""
+    for event in notes:
+        if verse not in event.lyrics:
+            out += "_ " if not out.endswith("-") else "_-"
+            continue
+        kind, text = event.lyrics[verse]
+        out += text.replace(" ", "~") + ("-" if kind in ("begin", "middle") else " ")
+    return re.sub(r"( _)+ *$", "", out).strip() if out.strip(" _-") else ""
+
+
+def text_to_lyrics(notes: list[Event], verse: int, text: str) -> int:
+    """Inverso di lyrics_to_text. Restituisce quante sillabe sono rimaste senza nota."""
+    for event in notes:
+        event.lyrics.pop(verse, None)
+    pieces = re.findall(r"[^\s-]+-?", text)
+    joined = False
+    for event, piece in zip(notes, pieces):
+        more = piece.endswith("-")
+        syllable = piece.rstrip("-").replace("~", " ")
+        if syllable == "_":
+            joined = joined and more
+            continue
+        kind = {(False, False): "single", (False, True): "begin", (True, True): "middle", (True, False): "end"}[(joined, more)]
+        event.lyrics[verse] = (kind, syllable)
+        joined = more
+    return max(0, len(pieces) - len(notes))
+
+
+# --- accordi ------------------------------------------------------------------------------------
+
+
+def _place_chords(score: Score, pages: list[dict], systems: list, offsets: list[int]) -> None:
+    for page_no, page in enumerate(pages):
+        rows = [s for s in systems if s[0] == page_no]
+        for item in page["chords"]:
+            x, y = item["x"], item["y"]
+            below = [s for s in rows if line_y(s[1][0], x, 0) + 2 * s[1][0]["unit"] > y]
+            if not below:
+                continue
+            _, staves, slots, first, count = min(below, key=lambda s: line_y(s[1][0], x, 0))
+            unit = staves[0]["unit"]
+            options = []
+            for number in range(first, first + count):
+                for part in score.parts:
+                    for event in part.measures[number]:
+                        if event.x is None or event.grace:
+                            continue
+                        if not event.notes and event.dur == score.info[number].length:
+                            continue  # la pausa intera è al centro della battuta, non all'inizio
+                        on_beat = event.onset.denominator == 1
+                        penalty = 0 if event.onset == 0 else 0.7 if on_beat else 2.0
+                        options.append((abs(event.x - x) / unit + penalty, number, event.onset))
+            if options:
+                _, number, onset = min(options)
+            else:
+                box = [score.info[n].box for n in range(first, first + count)]
+                number = first + min(range(count), key=lambda k: 0 if box[k][1] <= x <= box[k][3] else 1)
+                onset = F(0)
+            score.chords.append(ChordSymbol(number, onset, item["chord"], item["diagram"], item["text"]))
+            if item["chord"] is None:
+                score.warn(number, "C'è un diagramma di accordo di cui non leggo il nome: scrivilo tu nell'elenco degli accordi")
+            elif item["diagram"]:
+                if not matches_diagram(item["chord"], item["diagram"]):
+                    score.warn(number, f"Il diagramma non corrisponde al nome dell'accordo «{chord_label(item['chord'])}»: controllalo")
+    score.chords.sort(key=lambda c: (c.measure, c.beat))
+
+
+def chord_label(chord: dict | None) -> str:
+    if not chord:
+        return ""
+    alter = {-1: "b", 1: "#"}.get(chord["alter"], "")
+    return chord["root"] + alter + chord["kind"] + (f"/{chord['bass']}" if chord["bass"] else "")
+
+
+def _name_parts(score: Score, layout: list[dict], offsets: list[int]) -> None:
+    has_diagrams = any(c.diagram for c in score.chords)
+    loose = [o for o, s in zip(offsets, layout) if not s["grand"]]
+    number = 1
+    for index in loose:
+        part = score.parts[index]
+        if index == score.lyrics_part:
+            part.name, part.program = "Voce", 53
+        elif has_diagrams and part.clefs[0].startswith("G2") and _polyphonic(part):
+            part.name, part.program = "Chitarra", 25
+            if part.clefs[0] == "G2":
+                # La chitarra si scrive un'ottava sopra il suono reale
+                part.transpose = -12
+        else:
+            part.name = "Strumento" if len(loose) == 1 else f"Strumento {number}"
+            number += 1
+
+
+def _polyphonic(part: Part) -> bool:
+    return any(len({e.voice for e in events if e.notes}) > 1 or any(len(e.notes) > 1 for e in events) for events in part.measures)

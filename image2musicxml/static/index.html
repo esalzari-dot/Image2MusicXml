@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Image2MusicXml</title>
+<style>
+:root{--paper:#fbfaf6;--ink:#1d2430;--soft:#5c6573;--line:#d9d6cb;--card:#fff;--accent:#1f5f8b;--accent-ink:#fff;--warn:#a34a00;--warn-bg:#fdf0e1;--mark:rgba(200,90,0,.18)}
+@media (prefers-color-scheme:dark){:root{--paper:#15181d;--ink:#e9e7e0;--soft:#a3a9b3;--line:#343a44;--card:#1d2128;--accent:#7dbbe6;--accent-ink:#10202c;--warn:#f2b06b;--warn-bg:#33261a;--mark:rgba(242,160,80,.28)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header{padding:20px 24px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+h1{font:600 22px/1.2 Georgia,serif;margin:0}
+h2{font:600 17px/1.3 Georgia,serif;margin:0 0 10px}
+header p{margin:0;color:var(--soft)}
+main{padding:24px;max-width:1500px;margin:auto}
+button,select,input,textarea{font:inherit;color:inherit}
+button,.button{background:var(--accent);color:var(--accent-ink);border:0;border-radius:6px;padding:10px 16px;min-height:44px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+button.plain{background:none;color:var(--accent);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+input,select{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-height:42px;max-width:100%}
+#drop{border:2px dashed var(--line);border-radius:10px;padding:56px 24px;text-align:center;background:var(--card);max-width:760px;margin:40px auto}
+#drop.over{border-color:var(--accent)}
+#drop p{color:var(--soft);margin:8px 0 20px}
+#files{list-style:none;padding:0;margin:20px 0}
+#files li{padding:4px 0}
+#error{color:var(--warn);font-weight:600}
+#wait{max-width:760px;margin:60px auto;text-align:center}
+progress{width:100%;height:10px;accent-color:var(--accent)}
+.columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:28px;align-items:start}
+section{margin-bottom:28px}
+.sheet{position:relative;border:1px solid var(--line);background:#fff;margin-bottom:12px}
+.sheet img{display:block;width:100%}
+.sheet button{position:absolute;padding:0;min-height:0;border-radius:3px;background:var(--mark);border:2px solid #c05a00}
+.sheet button.now{background:transparent;border-color:#1f5f8b;border-width:3px;pointer-events:none}
+.photos{max-height:86vh;overflow:auto;position:sticky;top:12px}
+label{display:block;color:var(--soft);font-size:14px}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin-bottom:12px}
+.parts{display:grid;gap:10px}
+.part{display:grid;grid-template-columns:minmax(120px,1.2fr) minmax(130px,1fr) minmax(130px,1fr);gap:10px}
+.part input,.part select{width:100%}
+fieldset{border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:0 0 14px;background:var(--card)}
+legend{font:600 17px/1.3 Georgia,serif;padding:0 6px}
+fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-size:16px;min-height:40px}
+.chords{display:flex;flex-wrap:wrap;gap:12px}
+.chord{width:92px;text-align:center;font-size:13px;color:var(--soft)}
+.chord input{width:100%;text-align:center;font-weight:600;padding:4px}
+.chord svg{width:70px;height:78px;display:block;margin:4px auto;color:var(--ink)}
+.chord button{min-height:28px;padding:2px 8px;font-size:12px}
+.chord.off{opacity:.35}
+.line{display:grid;grid-template-columns:70px 1fr;gap:10px;align-items:center;margin-bottom:8px}
+.line input{width:100%}
+.hint{color:var(--soft);font-size:14px;margin:0 0 10px;max-width:70ch}
+#warnings{list-style:none;margin:0;padding:0}
+#warnings li{background:var(--warn-bg);color:var(--warn);border-radius:6px;margin-bottom:6px}
+#warnings button{all:unset;cursor:pointer;padding:10px 12px;display:block;width:100%;box-sizing:border-box}
+#warnings button:focus-visible{outline:3px solid var(--accent)}
+.preview{background:#fff;color:#000;border:1px solid var(--line);padding:8px;max-height:80vh;overflow:auto}
+.preview svg{width:100%;height:auto;display:block}
+.downloads{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+[hidden]{display:none!important}
+@media (max-width:900px){.columns{grid-template-columns:1fr}.photos{position:static;max-height:60vh}main{padding:16px}.part{grid-template-columns:1fr 1fr}.part :first-child{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<header><h1>Image2MusicXml</h1><p>Da foto e PDF di spartiti a MIDI, MuseScore e tablatura</p></header>
+<main>
+<div id="start">
+  <div id="drop">
+    <h2>Trascina qui le pagine dello spartito</h2>
+    <p>Foto, immagini o PDF. Più pagine: scegli i file nell'ordine giusto.</p>
+    <button id="pick" type="button">Scegli i file</button>
+    <input id="input" type="file" multiple accept="image/*,.pdf" hidden>
+    <ul id="files"></ul>
+    <button id="go" type="button" hidden>Leggi lo spartito</button>
+    <p id="error" role="alert"></p>
+  </div>
+</div>
+<div id="wait" hidden aria-live="polite"><h2 id="waitText">Preparo le pagine…</h2><progress id="bar" max="1"></progress><p class="hint" style="margin:14px auto">Circa mezzo minuto a pagina. La prima volta scarica anche i modelli di lettura.</p></div>
+<div id="work" hidden>
+  <div class="columns">
+    <div>
+      <section>
+        <h2>Originale</h2>
+        <p class="hint" id="photoHint"></p>
+        <div class="photos" id="photos"></div>
+      </section>
+    </div>
+    <div>
+      <section>
+        <div class="downloads">
+          <a class="button" data-kind="mscz">Scarica MuseScore</a>
+          <a class="button" data-kind="mid">Scarica MIDI</a>
+          <a class="button" data-kind="musicxml">Scarica MusicXML</a>
+          <button class="plain" id="again" type="button">Nuovo spartito</button>
+        </div>
+        <p class="hint" id="state" role="status" style="margin-top:8px"></p>
+      </section>
+      <section id="warnBox" hidden><h2>Da controllare</h2><ul id="warnings"></ul></section>
+      <fieldset id="tab">
+        <legend>Per quale pentagramma vuoi la tablatura?</legend>
+        <div id="tabParts"></div>
+        <div class="row" id="tabMore" hidden style="margin-top:10px">
+          <label>Accordatura<br><select id="tuning"></select></label>
+          <label>Capotasto<br><select id="capo"></select></label>
+        </div>
+      </fieldset>
+      <section>
+        <h2>Spartito</h2>
+        <div class="row">
+          <label style="flex:1">Titolo<br><input id="title" style="width:100%"></label>
+          <label>Tempo (♩ al minuto)<br><input id="tempo" type="number" min="20" max="300" style="width:120px"></label>
+        </div>
+        <div class="parts" id="parts"></div>
+      </section>
+      <section id="chordBox" hidden>
+        <h2>Accordi</h2>
+        <p class="hint">Puoi correggere il nome. Il diagramma resta com'è stampato sullo spartito.</p>
+        <div class="chords" id="chords"></div>
+      </section>
+      <section id="lyricBox" hidden>
+        <h2>Testo</h2>
+        <p class="hint">Una sillaba per nota: il trattino unisce le sillabe della stessa parola, <b>_</b> salta una nota.</p>
+        <div id="lyrics"></div>
+      </section>
+      <section><h2>Anteprima</h2><p class="hint">Versione semplificata: in MuseScore vedrai anche i diagrammi degli accordi e le note raggruppate.</p><div class="preview" id="preview"></div></section>
+    </div>
+  </div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
+const INSTRUMENTS=[[0,"Pianoforte"],[24,"Chitarra classica"],[25,"Chitarra acustica"],[27,"Chitarra elettrica"],[33,"Basso"],[40,"Violino"],[41,"Viola"],[42,"Violoncello"],[48,"Archi"],[53,"Voce"],[52,"Coro"],[56,"Tromba"],[65,"Sax contralto"],[66,"Sax tenore"],[68,"Oboe"],[71,"Clarinetto"],[73,"Flauto"],[19,"Organo"]];
+let files=[],job=null,data=null,timer=null,ticket=0;
+
+function show(name){for(const id of ["start","wait","work"])$(id).hidden=id!==name}
+function choose(list){files=[...list];$("files").replaceChildren(...files.map(f=>el("li",{textContent:f.name})));$("go").hidden=!files.length;$("error").textContent=""}
+$("pick").onclick=()=>$("input").click();
+$("input").onchange=e=>choose(e.target.files);
+$("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};
+$("drop").ondragleave=()=>$("drop").classList.remove("over");
+$("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");choose(e.dataTransfer.files)};
+$("again").onclick=()=>{location.hash="";location.reload()};
+
+async function call(url,options){
+  let response;
+  try{response=await fetch(url,options)}catch{throw new Error("Il programma non risponde: controlla che sia ancora aperto.")}
+  const body=await response.json().catch(()=>({}));
+  if(!response.ok)throw new Error(body.message||"Qualcosa non ha funzionato: riprova.");
+  return body;
+}
+function fail(message){show("start");$("error").textContent=message}
+
+$("go").onclick=async()=>{
+  const form=new FormData();files.forEach(f=>form.append("files",f));
+  show("wait");
+  try{job=(await call("/api/lavori",{method:"POST",body:form})).id;location.hash=job;await follow()}catch(e){fail(e.message)}
+};
+async function follow(){
+  show("wait");
+  for(;;){
+    const s=await call("/api/lavori/"+job);
+    if(s.status==="errore")return fail(s.message);
+    if(s.status==="pronto")break;
+    $("waitText").textContent=s.total?`Leggo la pagina ${Math.min(s.done+1,s.total)} di ${s.total}…`:"Preparo le pagine…";
+    if(s.total)$("bar").value=(s.done+.4)/s.total;else $("bar").removeAttribute("value");
+    await new Promise(r=>setTimeout(r,1000));
+  }
+  data=await call(`/api/lavori/${job}/spartito`);
+  build();show("work");await generate();
+}
+
+function diagram(d){
+  const svg=[],X=i=>10+i*10,top=16,h=10;
+  svg.push(`<rect x="10" y="${top-2}" width="50" height="3" fill="currentColor"/>`);
+  for(let i=0;i<6;i++)svg.push(`<path d="M${X(i)} ${top}V${top+h*d.frets}" stroke="currentColor"/>`);
+  for(let i=0;i<=d.frets;i++)svg.push(`<path d="M10 ${top+h*i}H60" stroke="currentColor"/>`);
+  if(d.barre)svg.push(`<path d="M${X(d.barre[0])} ${top-4}Q${(X(d.barre[0])+X(d.barre[1]))/2} ${top-13} ${X(d.barre[1])} ${top-4}" fill="none" stroke="currentColor" stroke-width="2"/>`);
+  for(const [s,f] of d.dots)svg.push(`<circle cx="${X(s)}" cy="${top+h*(f-.5)}" r="3.6" fill="currentColor"/>`);
+  for(const s of d.open)svg.push(`<circle cx="${X(s)}" cy="${top-7}" r="3" fill="none" stroke="currentColor"/>`);
+  for(const s of d.muted)svg.push(`<path d="M${X(s)-3} ${top-10}l6 6m0 -6l-6 6" stroke="currentColor"/>`);
+  return `<svg viewBox="0 0 70 ${top+h*d.frets+6}" role="img" aria-label="Diagramma dell'accordo">${svg.join("")}</svg>`;
+}
+function build(){
+  $("title").value="";$("tempo").value=data.tempo;
+  $("photos").replaceChildren(...data.pages.map((p,i)=>el("div",{className:"sheet"},el("img",{src:`/api/lavori/${job}/pagina/${i+1}`,alt:`Pagina ${i+1} dell'originale`}))));
+  $("parts").replaceChildren(...data.parts.map((p,i)=>{
+    const name=el("input",{value:p.name});name.setAttribute("aria-label",`Nome del pentagramma ${i+1}`);
+    const known=INSTRUMENTS.some(x=>x[0]===p.program)?INSTRUMENTS:[[p.program,"Suono "+(p.program+1)],...INSTRUMENTS];
+    const sound=el("select",{},...known.map(([v,t])=>el("option",{value:v,textContent:t})));sound.value=p.program;sound.setAttribute("aria-label","Suono di "+p.name);
+    const octave=el("select",{},...[[0,"Ottava com'è scritta"],[-1,"Un'ottava sotto"],[1,"Un'ottava sopra"]].map(([v,t])=>el("option",{value:v,textContent:t})));octave.value=p.octave;octave.setAttribute("aria-label","Ottava di "+p.name);
+    return el("div",{className:"part"},name,sound,octave);
+  }));
+  const options=[[-1,"Nessuna tablatura"],...data.parts.map((p,i)=>[i,`${i+1}. ${p.name} (${p.notes} note)`])];
+  $("tabParts").replaceChildren(...options.map(([v,t])=>el("label",{className:"choice"},el("input",{type:"radio",name:"tab",value:v,checked:v===-1}),t)));
+  $("tuning").replaceChildren(...Object.entries(data.tunings).map(([v,t])=>el("option",{value:v,textContent:t})));
+  $("capo").replaceChildren(...[...Array(11).keys()].map(v=>el("option",{value:v,textContent:v?v+"° tasto":"Nessuno"})));
+  $("chordBox").hidden=!data.chords.length;
+  $("chords").replaceChildren(...data.chords.map(c=>{
+    const input=el("input",{value:c.name});input.setAttribute("aria-label",`Accordo a battuta ${c.measure}`);
+    const picture=el("div");if(c.diagram)picture.innerHTML=diagram(c.diagram);
+    const remove=el("button",{type:"button",className:"plain",textContent:"Togli"});
+    const box=el("div",{className:"chord"},input,picture,el("div",{textContent:`batt. ${c.measure}`}),remove);
+    remove.onclick=()=>{const off=box.classList.toggle("off");remove.textContent=off?"Rimetti":"Togli";later()};
+    return box;
+  }));
+  $("lyricBox").hidden=!data.lyrics.length;
+  $("lyrics").replaceChildren(...data.lyrics.map(l=>{
+    const input=el("input",{value:l.text});input.setAttribute("aria-label",`Testo dalla battuta ${l.first+1}`);
+    return el("div",{className:"line"},el("label",{textContent:`batt. ${l.first+1}`+(l.verse>1?` (${l.verse}ª)`:"")}),input);
+  }));
+}
+$("work").addEventListener("input",()=>{const v=document.querySelector("[name=tab]:checked").value;$("tabMore").hidden=v==="-1";later()});
+function later(){clearTimeout(timer);$("state").textContent="Aggiorno…";timer=setTimeout(generate,600)}
+
+function choices(){
+  const tab=+document.querySelector("[name=tab]:checked").value;
+  return {
+    title:$("title").value,tempo:+$("tempo").value||null,
+    tab_part:tab<0?null:tab,tuning:$("tuning").value,capo:+$("capo").value,
+    parts:[...$("parts").children].map(r=>({name:r.children[0].value,program:+r.children[1].value,octave:+r.children[2].value})),
+    chords:[...$("chords").children].map(c=>c.classList.contains("off")?null:c.querySelector("input").value),
+    lyrics:[...$("lyrics").children].map((r,i)=>({first:data.lyrics[i].first,count:data.lyrics[i].count,verse:data.lyrics[i].verse,text:r.querySelector("input").value})),
+  };
+}
+async function generate(){
+  const mine=++ticket;$("state").textContent="Aggiorno…";
+  try{
+    const r=await call(`/api/lavori/${job}/genera`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(choices())});
+    if(mine!==ticket)return;
+    $("preview").innerHTML=r.preview.join("");
+    warnings(r.warnings);
+    $("state").textContent=data.tempo_found?"Pronto: i file contengono le ultime modifiche.":"Pronto. Non ho trovato l'indicazione di tempo sullo spartito: controlla quella qui sotto.";
+  }catch(e){if(mine===ticket)$("state").textContent=e.message}
+}
+function mark(number,className,label){
+  const box=data.measures[number-1]?.box;if(!box)return null;
+  const [page,x0,y0,x1,y1]=box,p=data.pages[page];
+  const b=el("button",{type:"button",className,title:label});b.setAttribute("aria-label",label);
+  Object.assign(b.style,{left:100*x0/p.width+"%",top:100*y0/p.height+"%",width:100*(x1-x0)/p.width+"%",height:100*(y1-y0)/p.height+"%"});
+  $("photos").children[page].append(b);return b;
+}
+function warnings(list){
+  $("warnBox").hidden=!list.length;
+  document.querySelectorAll(".sheet button").forEach(b=>b.remove());
+  $("photoHint").textContent=list.some(w=>w.measure)?"Le battute colorate sono quelle da controllare.":"";
+  [...new Set(list.map(w=>w.measure).filter(Boolean))].forEach(n=>mark(n,"",`Battuta ${n} da controllare`));
+  $("warnings").replaceChildren(...list.map(w=>{
+    const b=el("button",{type:"button",textContent:(w.measure?`Battuta ${w.measure}: `:"")+w.text});
+    b.onclick=()=>{document.querySelectorAll(".sheet .now").forEach(x=>x.remove());if(w.measure)mark(w.measure,"now","Battuta "+w.measure)?.scrollIntoView({block:"center",behavior:"smooth"})};
+    return el("li",{},b);
+  }));
+}
+document.querySelectorAll("[data-kind]").forEach(a=>{a.href="#";a.onclick=async e=>{
+  e.preventDefault();clearTimeout(timer);await generate();
+  location.href=`/api/lavori/${job}/scarica/${a.dataset.kind}?nome=${encodeURIComponent($("title").value)}`;
+}});
+if(/^#[0-9a-f]{32}$/.test(location.hash)){job=location.hash.slice(1);follow().catch(e=>fail(e.message))}
+</script>
+</body>
+</html>
