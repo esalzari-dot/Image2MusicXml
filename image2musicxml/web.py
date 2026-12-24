@@ -13,10 +13,8 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_file
 
-from .convert import Choices, apply_choices, describe, write_all
+from .convert import apply_choices, choices_from, overview, write_all
 from .reader import IMAGE_SUFFIXES, UnreadableInput, prepare_pages, read_pages
-from .score import build_score
-from .tab import TUNINGS
 
 STATIC = Path(__file__).parent / "static"
 MAX_UPLOAD = 200 * 1024 * 1024
@@ -88,32 +86,13 @@ def create_app(folder: Path) -> Flask:
 
     @app.get("/api/lavori/<job>/spartito")
     def score(job: str):
-        pages = pages_of(job)
-        summary = describe(build_score(pages))
-        summary["pages"] = [{"width": p["width"], "height": p["height"]} for p in pages]
-        summary["tunings"] = {key: name for key, (name, _) in TUNINGS.items()}
-        return jsonify(summary)
+        return jsonify(overview(pages_of(job)))
 
     @app.post("/api/lavori/<job>/genera")
     def generate(job: str):
         pages, target = pages_of(job), job_folder(job)
-        body = request.get_json(force=True)
-        tab_part = body.get("tab_part")
-        tuning = body.get("tuning", "standard")
-        if tuning not in TUNINGS:
-            return jsonify(message="Accordatura sconosciuta"), 400
         try:
-            choices = Choices(
-                title=str(body.get("title", ""))[:200],
-                tempo=min(400.0, max(10.0, float(body["tempo"]))) if body.get("tempo") else None,
-                parts=body.get("parts", []),
-                lyrics=body.get("lyrics", []),
-                chords=body.get("chords", []),
-                tab_part=None if tab_part is None else int(tab_part),
-                tuning=tuning,
-                capo=min(12, max(0, int(body.get("capo") or 0))),
-            )
-            result = apply_choices(pages, choices)
+            result = apply_choices(pages, choices_from(request.get_json(force=True)))
         except (KeyError, TypeError, ValueError) as error:
             return jsonify(message=f"Una delle scelte non è valida: {error}"), 400
         write_all(result, target / "risultato")

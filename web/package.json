@@ -1,0 +1,12 @@
+{
+  "name": "image2musicxml-web",
+  "private": true,
+  "description": "Librerie JavaScript della PWA",
+  "scripts": { "build": "python3 build.py", "serve": "python3 serve.py" },
+  "dependencies": {
+    "onnxruntime-web": "1.31.1",
+    "pdfjs-dist": "6.5.438",
+    "pyodide": "314.0.8",
+    "verovio": "6.5.0"
+  }
+}

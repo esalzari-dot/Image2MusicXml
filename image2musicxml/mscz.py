@@ -221,6 +221,15 @@ def _staff(score_element: ET.Element, staff_id: int, part: Part, score: Score, f
                 _event(voice, event, number, part, links, info.length, alone)
                 if group and group[1]:
                     _add(voice, "endTuplet")
+            if first and index == 0 and info.volta and number + 1 == len(score.info):
+                # Un finale che arriva in fondo al brano si chiude qui: non c'è una battuta successiva
+                begin = number
+                while begin and score.info[begin - 1].volta == info.volta:
+                    begin -= 1
+                location = _add(_add(_add(voice, "Spanner", type="Volta"), "prev"), "location")
+                if begin != number:
+                    _add(location, "measures", begin - number)
+                _add(location, "fractions", f"-{_whole(info.length)}")
 
 
 def _head(voice: ET.Element, part: Part, number: int, score: Score, first: bool) -> None:
@@ -254,7 +263,13 @@ def _head(voice: ET.Element, part: Part, number: int, score: Score, first: bool)
             _add(volta, "endHookType", 1)
             _add(volta, "beginText", f"{info.volta}.")
             _add(volta, "endings", info.volta)
-            _add(_add(_add(spanner, "next"), "location"), "measures", last + 1 - number)
+            location = _add(_add(spanner, "next"), "location")
+            if last + 1 < len(score.info):
+                _add(location, "measures", last + 1 - number)
+            else:  # chiuso in fondo all'ultima battuta, vedi _staff
+                if last != number:
+                    _add(location, "measures", last - number)
+                _add(location, "fractions", _whole(score.info[last].length))
     if first and number and score.info[number - 1].volta and score.info[number - 1].volta != info.volta:
         back = number - 1
         while back and score.info[back - 1].volta == score.info[number - 1].volta:

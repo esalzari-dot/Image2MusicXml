@@ -1,0 +1,85 @@
+{
+  "pyodide_packages": "https://cdn.jsdelivr.net/pyodide/v{version}/full/",
+  "wheels": [
+    {
+      "name": "homr",
+      "version": "1.0.0",
+      "url": "https://files.pythonhosted.org/packages/d1/64/327b2a0b985822796d187ed743c6bf34cbbedbb84d972f61153b0b9f351e/homr-1.0.0-py3-none-any.whl",
+      "sha256": "99085af8454d4e5dcc942feb6b1dbb937b79a0f133f478d12e81ae226548d54b"
+    },
+    {
+      "name": "rapidocr",
+      "version": "3.10.1",
+      "url": "https://files.pythonhosted.org/packages/95/6b/9867b4316ef83931a631470c9a79145a4f1206866085363b012b7bf58c75/rapidocr-3.10.1-py3-none-any.whl",
+      "sha256": "2ee479ab844a802aaffb22b8dd3ae05b5a5f73094578cfdd533c16bf8431a31d"
+    },
+    {
+      "name": "omegaconf",
+      "version": "2.4.0",
+      "url": "https://files.pythonhosted.org/packages/4f/bd/0d9f8247b0819385213d09564eda5c52d3673313c2414d51f72883ec24cd/omegaconf-2.4.0-py3-none-any.whl",
+      "sha256": "f141a664c777582405e3cc6e0545ecc79429e79f844995b1a6e71c35946a025c"
+    },
+    {
+      "name": "colorlog",
+      "version": "6.12.0",
+      "url": "https://files.pythonhosted.org/packages/d4/19/0b6647bf5e331521e55d2b63bfbdc210bd9cd605189273f03614a05f702d/colorlog-6.12.0-py3-none-any.whl",
+      "sha256": "30d392604e9110045a2c2aeefc27d7a017abbab63f3a8aee594eac0801df784e"
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "url": "https://files.pythonhosted.org/packages/62/3b/1be88874b4a3ba59026e1eb28bf3a1e9b56641162e86cbfd38baeb3282d9/tqdm-4.70.2-py3-none-any.whl",
+      "sha256": "5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e"
+    },
+    {
+      "name": "mido",
+      "version": "1.3.3",
+      "url": "https://files.pythonhosted.org/packages/fd/28/45deb15c11859d2f10702b32e71de9328a9fa494f989626916db39a9617f/mido-1.3.3-py3-none-any.whl",
+      "sha256": "01033c9b10b049e4436fca2762194ca839b09a4334091dd3c34e7f4ae674fd8a"
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+      "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+      "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+    }
+  ],
+  "models": [
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/segnet_308-3296ccd40960f90ca6ab9c035cca945675d30a0f.zip",
+      "sha256": "1d4277354a8397a6830ef1279232e6d989c2d254b7451525e53ff3d3754b1f70",
+      "stage": "pagina"
+    },
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/encoder_pytorch_model_617-b37c78a93962ecd3b4d64c17c1e4e9452e695497.zip",
+      "sha256": "788a5a12836a4ec650ce1003f804ca9bcedfef748a2731bae403fd7be950cf89",
+      "stage": "note"
+    },
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/decoder_pytorch_model_617-b37c78a93962ecd3b4d64c17c1e4e9452e695497.zip",
+      "sha256": "92de68e9e5c83164e23c65b8e07f6ace3cc8df86eac26635bceeed7e6a33c978",
+      "stage": "note"
+    },
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/staff_relations_pdmx2-cc40992a36690003f7ed2bebe197016f19242fa6.zip",
+      "sha256": "d661c4c5b01d59e5a7a62d5d2f6e85ca59f511f752803fccbb71ec1fdc637034",
+      "stage": ""
+    },
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/staff_pieces_h1-165e413e0edb2d8d2486e2bface8f345e6641ec9.zip",
+      "sha256": "fab3364f98cb161ca7bbbd4ad71f0770b038b92a319a9fdd4604c3c745e34eb3",
+      "stage": ""
+    },
+    {
+      "url": "https://github.com/liebharc/homr/releases/download/onnx_checkpoints/numbers_v1.zip",
+      "sha256": "9e110413494360be33db1653a403df90085f2cf3e73e6b34cfa7519fdd027473",
+      "stage": ""
+    }
+  ]
+}

@@ -35,6 +35,45 @@ image2musicxml pagina1.jpg pagina2.jpg --titolo "Il mio brano" --tab 2 -o risult
 
 `image2musicxml --help` elenca le altre opzioni (tempo, accordatura, capotasto).
 
+## Versione web (PWA)
+
+La cartella `web/` costruisce una versione che gira nel browser, senza installare nulla: lo
+spartito resta sul dispositivo e, dopo il primo avvio (circa 260 MB da scaricare), funziona anche
+senza connessione. Usa lo stesso codice Python della versione per computer, tramite Pyodide.
+
+Per provarla sul computer servono Node.js e Python:
+
+```bash
+cd web && npm ci && python3 build.py && python3 serve.py
+```
+
+### Pubblicarla su Cloudflare Pages
+
+Collega il repository da *Workers & Pages* e imposta:
+
+| Campo | Valore |
+|---|---|
+| Framework preset | None |
+| Root directory | `web` |
+| Build command | `python3 build.py` |
+| Build output directory | `dist` |
+
+Le librerie di `package.json` le installa Cloudflare da solo. Le intestazioni necessarie sono in
+`web/src/_headers`; i modelli vengono divisi in pezzi per stare nel limite di 25 MB a file.
+
+Versioni e impronte di ciò che viene scaricato sono in `web/sources.json` e `web/package-lock.json`.
+
+| File in `web/src` | Compito |
+|---|---|
+| `app.js` | prepara le pagine, scarica e conserva i modelli, coordina i worker |
+| `lettore.js` | worker con Python |
+| `motore.js` | worker con i modelli (ONNX Runtime) |
+| `anteprima.js` | worker che disegna l'anteprima (Verovio) |
+| `py/` | sostituti di `onnxruntime` e altri moduli per il browser |
+| `sw.js` | funzionamento offline |
+
+L'interfaccia è la stessa del programma: `image2musicxml/static/index.html`.
+
 ## Come fotografare
 
 Pagina intera, a fuoco, luce uniforme, telefono parallelo al foglio. Una pagina un po' curva va bene.

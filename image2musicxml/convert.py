@@ -10,7 +10,7 @@ from .mscz import write_mscz
 from .musicxml import write_musicxml
 from .reader import parse_chord
 from .score import Score, build_score, chord_label, lyric_notes, lyrics_to_text, text_to_lyrics
-from .tab import make_tab, shift_octaves
+from .tab import TUNINGS, make_tab, shift_octaves
 
 
 @dataclass
@@ -23,6 +23,31 @@ class Choices:
     tab_part: int | None = None
     tuning: str = "standard"
     capo: int = 0
+
+
+def choices_from(body: dict) -> Choices:
+    """Le scelte arrivate dall'interfaccia, ricondotte a valori sensati; ValueError se non si capiscono."""
+    tuning, tab_part = body.get("tuning", "standard"), body.get("tab_part")
+    if tuning not in TUNINGS:
+        raise ValueError("accordatura sconosciuta")
+    return Choices(
+        title=str(body.get("title", ""))[:200],
+        tempo=min(400.0, max(10.0, float(body["tempo"]))) if body.get("tempo") else None,
+        parts=body.get("parts", []),
+        lyrics=body.get("lyrics", []),
+        chords=body.get("chords", []),
+        tab_part=None if tab_part is None else int(tab_part),
+        tuning=tuning,
+        capo=min(12, max(0, int(body.get("capo") or 0))),
+    )
+
+
+def overview(pages: list[dict]) -> dict:
+    """Quello che l'interfaccia mostra appena finita la lettura."""
+    return describe(build_score(pages)) | {
+        "pages": [{"width": p["width"], "height": p["height"]} for p in pages],
+        "tunings": {key: name for key, (name, _) in TUNINGS.items()},
+    }
 
 
 def systems_of(score: Score) -> list[tuple[int, int]]:
