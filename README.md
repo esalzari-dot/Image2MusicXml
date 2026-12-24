@@ -47,16 +47,19 @@ Per provarla sul computer servono Node.js e Python:
 cd web && npm ci && python3 build.py && python3 serve.py
 ```
 
-### Pubblicarla su Cloudflare Pages
+### Pubblicarla su Cloudflare
 
 Collega il repository da *Workers & Pages* e imposta:
 
 | Campo | Valore |
 |---|---|
-| Framework preset | None |
-| Root directory | `web` |
+| Root directory (o *Path*) | `web` |
 | Build command | `python3 build.py` |
-| Build output directory | `dist` |
+| Build output directory (solo Pages) | `dist` |
+| Deploy command (solo Worker) | `npx wrangler deploy` |
+
+Senza `web` come cartella di partenza la costruzione fallisce con `pip install .`: Cloudflare
+prova a installare la versione per computer.
 
 Le librerie di `package.json` le installa Cloudflare da solo. Le intestazioni necessarie sono in
 `web/src/_headers`; i modelli vengono divisi in pezzi per stare nel limite di 25 MB a file.

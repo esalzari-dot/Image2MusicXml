@@ -11,3 +11,4 @@ lavori/
 *.mscz
 node_modules/
 web/.cache/
+.wrangler/
