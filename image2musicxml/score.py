@@ -862,7 +862,9 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
                 lines[-1].append(item)
             for line in lines:
                 line_words = [w for _, w in line]
-                if all(parse_chord(w["text"]) for w in line_words):
+                # Righe di soli accordi, anche se l'OCR ne ha storpiato qualcuno
+                names = sum(parse_chord(w["text"]) is not None for w in line_words)
+                if names == len(line_words) or (names >= 3 and names >= 0.7 * len(line_words)):
                     continue
                 rows.setdefault(offsets[slot], []).append((system_no, line_words, first, count, unit))
     if not rows:

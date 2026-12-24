@@ -132,7 +132,7 @@ def test_hyphenation(word, expected):
 
 @pytest.mark.parametrize(
     "text, expected",
-    [("Bb", ("B", -1, "")), ("F#m7/C#", ("F", 1, "m7")), ("Cmaj7", ("C", 0, "maj7")), ("Rem", ("D", 0, "m")), ("1.C", ("C", 0, "")), ("Come", None), ("Amore", None), ("è", None)],
+    [("Bb", ("B", -1, "")), ("F#m7/C#", ("F", 1, "m7")), ("Cmaj7", ("C", 0, "maj7")), ("Rem", ("D", 0, "m")), ("1.C", ("C", 0, "")), ("12C", ("C", 0, "")), ("Come", None), ("Amore", None), ("è", None)],
 )
 def test_chord_names(text, expected):
     chord = parse_chord(text)
@@ -224,3 +224,22 @@ def test_grand_staff_and_triplets(tmp_path):
     assert [e.dur for e in score.parts[0].measures[0]] == [F(1, 3)] * 3 + [F(1)]
     write_all(score, tmp_path)
     assert describe(score)["parts"][1]["notes"] == 1
+
+
+def test_row_of_chords_is_not_a_verse():
+    tokens = HEAD + [n("4", "C4", x=200), n("4", "D4", x=400), n("4", "E4", x=600), n("4", "F4", x=800), BAR]
+    words = [
+        {"text": t, "score": 1, "row": 0, "x0": x, "x1": x + 30, "y": 180, "h": 20}
+        for t, x in (("Am", 190), ("Dm7", 390), ("G7", 590), ("l2.C", 790))
+    ]
+    assert build_score([page([staff(tokens)], words=words)]).lyrics_part is None
+
+
+def test_last_volta_is_closed(tmp_path):
+    score = build_score([page([staff(HEAD + WHOLE * 4)])])
+    score.info[1].volta, score.info[1].repeat_end = 1, True
+    score.info[2].volta = score.info[3].volta = 2
+    with zipfile.ZipFile(write_all(score, tmp_path)["mscz"]) as archive:
+        root = ET.fromstring(archive.read("spartito.mscx"))
+    spanners = root.findall(".//Spanner[@type='Volta']")
+    assert len([s for s in spanners if s.find("next") is not None]) == len([s for s in spanners if s.find("prev") is not None]) == 2

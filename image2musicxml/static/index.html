@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Image2MusicXml</title>
+<!--pwa:head-->
 <style>
 :root{--paper:#fbfaf6;--ink:#1d2430;--soft:#5c6573;--line:#d9d6cb;--card:#fff;--accent:#1f5f8b;--accent-ink:#fff;--warn:#a34a00;--warn-bg:#fdf0e1;--mark:rgba(200,90,0,.18)}
 @media (prefers-color-scheme:dark){:root{--paper:#15181d;--ink:#e9e7e0;--soft:#a3a9b3;--line:#343a44;--card:#1d2128;--accent:#7dbbe6;--accent-ink:#10202c;--warn:#f2b06b;--warn-bg:#33261a;--mark:rgba(242,160,80,.28)}}
@@ -75,9 +76,10 @@ fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-
     <ul id="files"></ul>
     <button id="go" type="button" hidden>Leggi lo spartito</button>
     <p id="error" role="alert"></p>
+    <p class="hint" id="notice" style="margin:14px auto 0"></p>
   </div>
 </div>
-<div id="wait" hidden aria-live="polite"><h2 id="waitText">Preparo le pagine…</h2><progress id="bar" max="1"></progress><p class="hint" style="margin:14px auto">Circa mezzo minuto a pagina. La prima volta scarica anche i modelli di lettura.</p></div>
+<div id="wait" hidden aria-live="polite"><h2 id="waitText">Preparo le pagine…</h2><progress id="bar" max="1"></progress><p class="hint" id="waitHint" style="margin:14px auto">Circa mezzo minuto a pagina. La prima volta scarica anche i modelli di lettura.</p></div>
 <div id="work" hidden>
   <div class="columns">
     <div>
@@ -129,6 +131,7 @@ fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-
   </div>
 </div>
 </main>
+<!--pwa:script-->
 <script>
 const $=id=>document.getElementById(id);
 const el=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e};
@@ -142,7 +145,7 @@ $("input").onchange=e=>choose(e.target.files);
 $("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};
 $("drop").ondragleave=()=>$("drop").classList.remove("over");
 $("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");choose(e.dataTransfer.files)};
-$("again").onclick=()=>{location.hash="";location.reload()};
+$("again").onclick=()=>{clearTimeout(timer);ticket++;history.replaceState(null,"",location.pathname);$("input").value="";choose([]);show("start")};
 
 async function call(url,options){
   let response;
@@ -151,24 +154,33 @@ async function call(url,options){
   if(!response.ok)throw new Error(body.message||"Qualcosa non ha funzionato: riprova.");
   return body;
 }
+// Chi fa il lavoro: il programma sul computer, oppure (nella PWA) il browser stesso con window.backend
+const backend=window.backend??{
+  remembers:true,
+  start:async list=>{const form=new FormData();list.forEach(f=>form.append("files",f));return (await call("/api/lavori",{method:"POST",body:form})).id},
+  status:job=>call("/api/lavori/"+job),
+  score:job=>call(`/api/lavori/${job}/spartito`),
+  page:(job,number)=>`/api/lavori/${job}/pagina/${number}`,
+  generate:(job,body)=>call(`/api/lavori/${job}/genera`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}),
+  download:(job,kind,name)=>{location.href=`/api/lavori/${job}/scarica/${kind}?nome=${encodeURIComponent(name)}`},
+};
 function fail(message){show("start");$("error").textContent=message}
 
 $("go").onclick=async()=>{
-  const form=new FormData();files.forEach(f=>form.append("files",f));
   show("wait");
-  try{job=(await call("/api/lavori",{method:"POST",body:form})).id;location.hash=job;await follow()}catch(e){fail(e.message)}
+  try{job=await backend.start(files);if(backend.remembers)location.hash=job;await follow()}catch(e){fail(e.message)}
 };
 async function follow(){
   show("wait");
   for(;;){
-    const s=await call("/api/lavori/"+job);
+    const s=await backend.status(job);
     if(s.status==="errore")return fail(s.message);
     if(s.status==="pronto")break;
-    $("waitText").textContent=s.total?`Leggo la pagina ${Math.min(s.done+1,s.total)} di ${s.total}…`:"Preparo le pagine…";
-    if(s.total)$("bar").value=(s.done+.4)/s.total;else $("bar").removeAttribute("value");
+    $("waitText").textContent=s.label?s.label:s.total?`Leggo la pagina ${Math.min(s.done+1,s.total)} di ${s.total}…`:"Preparo le pagine…";
+    if(s.progress!=null)$("bar").value=s.progress;else if(s.total)$("bar").value=(s.done+.4)/s.total;else $("bar").removeAttribute("value");
     await new Promise(r=>setTimeout(r,1000));
   }
-  data=await call(`/api/lavori/${job}/spartito`);
+  data=await backend.score(job);
   build();show("work");await generate();
 }
 
@@ -185,7 +197,7 @@ function diagram(d){
 }
 function build(){
   $("title").value="";$("tempo").value=data.tempo;
-  $("photos").replaceChildren(...data.pages.map((p,i)=>el("div",{className:"sheet"},el("img",{src:`/api/lavori/${job}/pagina/${i+1}`,alt:`Pagina ${i+1} dell'originale`}))));
+  $("photos").replaceChildren(...data.pages.map((p,i)=>el("div",{className:"sheet"},el("img",{src:backend.page(job,i+1),alt:`Pagina ${i+1} dell'originale`}))));
   $("parts").replaceChildren(...data.parts.map((p,i)=>{
     const name=el("input",{value:p.name});name.setAttribute("aria-label",`Nome del pentagramma ${i+1}`);
     const known=INSTRUMENTS.some(x=>x[0]===p.program)?INSTRUMENTS:[[p.program,"Suono "+(p.program+1)],...INSTRUMENTS];
@@ -228,7 +240,7 @@ function choices(){
 async function generate(){
   const mine=++ticket;$("state").textContent="Aggiorno…";
   try{
-    const r=await call(`/api/lavori/${job}/genera`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(choices())});
+    const r=await backend.generate(job,choices());
     if(mine!==ticket)return;
     $("preview").innerHTML=r.preview.join("");
     warnings(r.warnings);
@@ -255,9 +267,9 @@ function warnings(list){
 }
 document.querySelectorAll("[data-kind]").forEach(a=>{a.href="#";a.onclick=async e=>{
   e.preventDefault();clearTimeout(timer);await generate();
-  location.href=`/api/lavori/${job}/scarica/${a.dataset.kind}?nome=${encodeURIComponent($("title").value)}`;
+  try{await backend.download(job,a.dataset.kind,$("title").value)}catch(e){$("state").textContent=e.message}
 }});
-if(/^#[0-9a-f]{32}$/.test(location.hash)){job=location.hash.slice(1);follow().catch(e=>fail(e.message))}
+if(backend.remembers&&/^#[0-9a-f]{32}$/.test(location.hash)){job=location.hash.slice(1);follow().catch(e=>fail(e.message))}
 </script>
 </body>
 </html>

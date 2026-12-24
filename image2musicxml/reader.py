@@ -171,7 +171,7 @@ _CHORD = re.compile(
 
 def parse_chord(text: str) -> dict | None:
     """'Bb' -> {'root': 'B', 'alter': -1, 'kind': '', 'bass': ''}; None se non è un accordo."""
-    text = re.sub(r"^\[?\d{1,2}[.,]\s*", "", text)  # "1.C": l'accordo è sotto un finale numerato
+    text = re.sub(r"^\[?\d{1,2}[.,]?\s*(?=[A-G])", "", text)  # "1.C": l'accordo è sotto un finale numerato
     text = re.sub(r"[\s。.·'`’_]", "", text).replace("♭", "b").replace("♯", "#")
     italian = re.match(r"^(DO|RE|MI|FA|SOL|LA|SI)(?![a-z])", text) or re.match(
         r"^(Do|Re|Mi|Fa|Sol|La|Si)(?=$|[b#m\-0-9/])", text

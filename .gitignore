@@ -9,3 +9,6 @@ dist/
 lavori/
 *.mid
 *.mscz
+node_modules/
+web/.cache/
+.wrangler/
