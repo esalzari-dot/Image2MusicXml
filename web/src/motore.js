@@ -1,21 +1,20 @@
 // Worker con i modelli (ONNX Runtime). Risponde a lettore.js scrivendo in memoria condivisa.
 // Il primo worker fa solo da portiere: per ogni fase (pagina, note, testo) ne crea un altro e chiude
 // il precedente, perché la memoria di WebAssembly si libera solo chiudendo il worker.
+// Sui computer un altro worker prova la scheda grafica: vedi doorkeeper.
 import * as ort from "./lib/onnxruntime/ort.wasm.min.mjs";
 
 const DONE = 1, TOO_BIG = 2, FAILED = 3;
 const ARRAYS = { float32: Float32Array, float64: Float64Array, int64: BigInt64Array, int32: Int32Array, uint8: Uint8Array, bool: Uint8Array };
 const sessions = new Map();
-let models, last;
+let models, last, runtime = ort, provider = "wasm";
 
 ort.env.wasm.wasmPaths = new URL("./lib/onnxruntime/", import.meta.url).href;
-ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 1);
+const cores = navigator.hardwareConcurrency || 1; // conta anche i core virtuali, che qui non aiutano
+ort.env.wasm.numThreads = Math.min(cores, Math.max(4, Math.min(8, cores >> 1)));
 ort.env.logLevel = "error";
 
-async function session(name) {
-  if (sessions.has(name)) return sessions.get(name);
-  const model = models[name];
-  if (!model) throw new Error(`Modello sconosciuto: ${name}`);
+async function download(model) {
   const bytes = new Uint8Array(model.size);
   let at = 0;
   for (const part of model.parts) {
@@ -26,8 +25,16 @@ async function session(name) {
     at += chunk.length;
   }
   if (at !== model.size) throw new Error("Un modello è arrivato incompleto: riprova");
-  const created = await ort.InferenceSession.create(bytes, {
-    executionProviders: ["wasm"],
+  return bytes;
+}
+
+async function session(name) {
+  if (sessions.has(name)) return sessions.get(name);
+  const model = models[name];
+  if (!model) throw new Error(`Modello sconosciuto: ${name}`);
+  const bytes = await download(model);
+  const created = await runtime.InferenceSession.create(bytes, {
+    executionProviders: [provider],
     enableCpuMemArena: false, // più lento di poco, ma il picco di memoria decide se un telefono ce la fa
     enableMemPattern: false,
   });
@@ -39,7 +46,7 @@ function tensors({ arrays, payload }) {
   const feeds = {};
   arrays.forEach(({ name, type, dims }, i) => {
     const bytes = payload[i];
-    feeds[name] = new ort.Tensor(type, new ARRAYS[type](bytes.buffer, bytes.byteOffset, bytes.byteLength / ARRAYS[type].BYTES_PER_ELEMENT), dims);
+    feeds[name] = new runtime.Tensor(type, new ARRAYS[type](bytes.buffer, bytes.byteOffset, bytes.byteLength / ARRAYS[type].BYTES_PER_ELEMENT), dims);
   });
   return feeds;
 }
@@ -125,29 +132,149 @@ async function handle({ data }) {
   }
 }
 
+const copyOf = request => ({ ...request, payload: request.payload.map(p => p.slice()) });
+const buffers = request => request.payload?.map(p => p.buffer) ?? [];
+const firstOutput = results => Object.values(results)[0].data;
+
+async function rehearse(request, times) {
+  const net = await session(request.model);
+  let results, time;
+  for (let i = 0; i < times; i++) {
+    const feeds = tensors(request), start = performance.now();
+    results = await net.run(feeds, request.options.outputs);
+    time = performance.now() - start;
+  }
+  return { model: request.model, time, output: firstOutput(results).slice() };
+}
+
 function calculator() {
-  onmessage = event => {
-    if (event.data.models) models = event.data.models;
-    else handle(event);
+  onmessage = async event => {
+    const { data } = event;
+    if (data.models) models = data.models;
+    else if (data.compare) {
+      const start = performance.now(), copy = copyOf(data.compare);
+      await handle({ data: data.compare });
+      const time = performance.now() - start;
+      // Il risultato per il confronto si ricalcola qui, mentre Python lavora già su quello consegnato
+      rehearse(copy, 1).then(r => postMessage({ reference: { ...r, time: Math.min(r.time, time) } }), () => {});
+    } else handle(event);
   };
 }
 
+function graphics() {
+  let queue = Promise.resolve();
+  const later = task => (queue = queue.then(task));
+  onmessage = ({ data }) => {
+    if (data.models) later(async () => {
+      models = data.models;
+      runtime = await import("./lib/onnxruntime/ort.webgpu.min.mjs");
+      provider = "webgpu";
+      runtime.env.wasm.numThreads = 1;
+      runtime.env.wasm.wasmPaths = { mjs: new URL("./lib/onnxruntime/ort-wasm-simd-threaded.asyncify.mjs", import.meta.url).href };
+      runtime.env.wasm.wasmBinary = (await download(data.gpu)).buffer;
+      runtime.env.logLevel = "error";
+      for (const [model, { gpu }] of Object.entries(models)) {
+        if (!gpu) continue;
+        const net = await session(model);
+        if (gpu.dims) {
+          const zeros = new runtime.Tensor("float32", new Float32Array(gpu.dims.reduce((a, b) => a * b)), gpu.dims);
+          await net.run({ [net.inputNames[0]]: zeros }); // compila i programmi della scheda
+        }
+        postMessage({ ready: model });
+      }
+    }).catch(error => postMessage({ broken: String(error.message || error) }));
+    else if (data.rehearse) later(async () => postMessage({ trial: await rehearse(data.rehearse, 2) })).catch(error => postMessage({ broken: String(error.message || error) }));
+    else if (data.operation === "resend") handle({ data });
+    else later(async () => {
+      let parts;
+      try { parts = await answer({ ...data, payload: data.payload.map(p => p.slice()) }); }
+      catch (error) { return postMessage({ broken: String(error.message || error), request: data }, buffers(data)); }
+      reply(data.signal, data.buffer, DONE, parts);
+      postMessage({ served: true });
+    });
+  };
+}
+
+// La scheda grafica entra in gioco un modello alla volta, solo dopo che su un pezzo vero della pagina
+// ha dato gli stessi numeri del processore in meno tempo. Finché non è pronta lavora il processore;
+// se si guasta o si blocca, la richiesta in corso torna al processore.
 function doorkeeper() {
-  let child, stage;
+  const PATIENCE = 20000;
+  const verdict = {}, trials = {}, times = {}; // verdict: pronto, in prova, sì, no
+  let child, stage, card, answering, pending, timer, force;
+
+  const toProcessor = (request, wrap) => {
+    const wanted = models[request.model]?.stage || stage || "pagina";
+    if (wanted !== stage) {
+      child?.terminate();
+      stage = wanted;
+      child = new Worker(import.meta.url, { type: "module", name: "calcolo" });
+      child.onerror = event => { throw new Error(event.message || "motore interrotto"); }; // lo vede app.js
+      child.onmessage = ({ data }) => compare("reference", data.reference);
+      child.postMessage({ models });
+    }
+    answering = child;
+    child.postMessage(wrap ? { compare: request } : request, buffers(request));
+  };
+  const dismiss = (reason, request = pending) => {
+    clearTimeout(timer);
+    console.debug("Scheda grafica non usata:", reason);
+    card?.terminate();
+    card = pending = null;
+    if (request) toProcessor(request);
+    report();
+  };
+  const report = () => postMessage({ graphics: card ? Object.keys(verdict).filter(m => verdict[m] === "sì") : [], times });
+  const compare = (kind, result) => {
+    if (!card) return;
+    const trial = (trials[result.model] ??= {});
+    trial[kind] = result;
+    if (!trial.reference || !trial.trial) return;
+    const a = trial.reference.output, b = trial.trial.output;
+    let largest = 0, difference = 0;
+    for (let i = 0; i < a.length; i++) {
+      largest = Math.max(largest, Math.abs(a[i]));
+      const d = Math.abs(a[i] - b[i]);
+      if (!(d <= difference)) difference = d; // così anche NaN conta come differenza
+    }
+    const same = a.length === b.length && difference <= 1e-3 * Math.max(1, largest);
+    times[result.model] = { processor: Math.round(trial.reference.time), graphics: Math.round(trial.trial.time), difference };
+    verdict[result.model] = same && (force || trial.trial.time < 0.8 * trial.reference.time) ? "sì" : "no";
+    delete trials[result.model];
+    report();
+  };
+
   onmessage = ({ data }) => {
     models = data.models;
+    if (data.gpu) {
+      force = data.force;
+      card = new Worker(import.meta.url, { type: "module", name: "scheda" });
+      card.onerror = event => dismiss(event.message);
+      timer = setTimeout(() => dismiss("troppo lenta ad avviarsi"), PATIENCE);
+      card.onmessage = ({ data }) => {
+        if (data.broken) dismiss(data.broken, data.request ?? pending);
+        else if (data.trial) compare("trial", data.trial);
+        else if (data.served) { clearTimeout(timer); pending = null; }
+        else if (data.ready) { clearTimeout(timer); verdict[data.ready] = "pronto"; }
+      };
+      card.postMessage({ models, gpu: data.gpu });
+    }
     data.port.onmessage = ({ data: request }) => {
-      const wanted = models[request.model]?.stage || stage || "pagina";
-      if (wanted !== stage) {
-        child?.terminate();
-        stage = wanted;
-        child = new Worker(import.meta.url, { type: "module", name: "calcolo" });
-        child.onerror = event => { throw new Error(event.message || "motore interrotto"); }; // lo vede app.js
-        child.postMessage({ models });
+      if (request.operation === "resend") return answering.postMessage(request);
+      if (request.operation !== "run" || !card) return toProcessor(request);
+      if (verdict[request.model] === "sì") {
+        clearTimeout(timer);
+        pending = request; // postMessage copia i dati: questi restano per il processore, se servisse
+        timer = setTimeout(() => dismiss("non risponde"), PATIENCE);
+        answering = card;
+        return card.postMessage(request);
       }
-      child.postMessage(request, request.payload?.map(p => p.buffer) ?? []);
+      if (verdict[request.model] !== "pronto") return toProcessor(request);
+      verdict[request.model] = "in prova";
+      card.postMessage({ rehearse: request });
+      toProcessor(request, true);
     };
   };
 }
 
-self.name === "calcolo" ? calculator() : doorkeeper();
+({ calcolo: calculator, scheda: graphics }[self.name] ?? doorkeeper)();

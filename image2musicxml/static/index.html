@@ -257,7 +257,7 @@ function mark(number,className,label){
 function warnings(list){
   $("warnBox").hidden=!list.length;
   document.querySelectorAll(".sheet button").forEach(b=>b.remove());
-  $("photoHint").textContent=list.some(w=>w.measure)?"Le battute colorate sono quelle da controllare.":"";
+  $("photoHint").textContent=(data.note??"")+(list.some(w=>w.measure)?"Le battute colorate sono quelle da controllare.":"");
   [...new Set(list.map(w=>w.measure).filter(Boolean))].forEach(n=>mark(n,"",`Battuta ${n} da controllare`));
   $("warnings").replaceChildren(...list.map(w=>{
     const b=el("button",{type:"button",textContent:(w.measure?`Battuta ${w.measure}: `:"")+w.text});

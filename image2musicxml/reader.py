@@ -80,6 +80,9 @@ def _read_staves(path: Path) -> list[dict]:
     from homr.system_repair import repair_systems
     from homr.transformer.configs import Config
 
+    from . import faster
+
+    faster.install()
     download_weights(False, False, False)
     options = ProcessingConfig(
         enable_debug=False,
