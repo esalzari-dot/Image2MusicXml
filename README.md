@@ -38,7 +38,7 @@ image2musicxml pagina1.jpg pagina2.jpg --titolo "Il mio brano" --tab 2 -o risult
 ## Versione web (PWA)
 
 La cartella `web/` costruisce una versione che gira nel browser, senza installare nulla: lo
-spartito resta sul dispositivo e, dopo il primo avvio (circa 260 MB da scaricare), funziona anche
+spartito resta sul dispositivo e, dopo il primo avvio (da 260 a 290 MB da scaricare), funziona anche
 senza connessione. Usa lo stesso codice Python della versione per computer, tramite Pyodide.
 
 Per provarla sul computer servono Node.js e Python:
@@ -46,6 +46,10 @@ Per provarla sul computer servono Node.js e Python:
 ```bash
 cd web && npm ci && python3 build.py && python3 serve.py
 ```
+
+Su un computer con scheda grafica, anche integrata, i modelli pesanti passano a WebGPU dopo una
+verifica automatica: stessi numeri del processore e meno tempo. Per confrontare si può aggiungere
+`?gpu=0` all'indirizzo, che la esclude. Finita la lettura, l'app scrive quanto ha impiegato e come.
 
 ### Pubblicarla su Cloudflare
 
@@ -98,6 +102,7 @@ Pagina intera, a fuoco, luce uniforme, telefono parallelo al foglio. Una pagina 
 | `diagrams.py` | trova e legge i diagrammi degli accordi |
 | `score.py` | ricostruisce parti, battute, voci, legature, testo e accordi |
 | `tab.py` | sceglie corde e tasti |
+| `faster.py` | versioni più rapide di funzioni di homr |
 | `mscz.py`, `midi.py`, `musicxml.py` | scrivono i file |
 | `web.py`, `static/` | interfaccia locale |
 

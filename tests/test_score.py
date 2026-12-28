@@ -243,3 +243,16 @@ def test_last_volta_is_closed(tmp_path):
         root = ET.fromstring(archive.read("spartito.mscx"))
     spanners = root.findall(".//Spanner[@type='Volta']")
     assert len([s for s in spanners if s.find("next") is not None]) == len([s for s in spanners if s.find("prev") is not None]) == 2
+
+
+def test_faster_functions_match_homr():
+    dewarping = pytest.importorskip("homr.staff_dewarping")
+    from image2musicxml.faster import find_simplex
+
+    random = np.random.default_rng(1)
+    points = random.uniform(0, 500, (60, 2)).astype(np.float32)
+    triangles = dewarping.DelaunayTriangulation(points)
+    original = getattr(dewarping.DelaunayTriangulation, "find_simplex")
+    assert original is not find_simplex
+    asked = np.concatenate([random.uniform(-20, 520, (300, 2)).astype(np.float32), points])
+    assert find_simplex(triangles, asked).tolist() == original(triangles, asked).tolist()

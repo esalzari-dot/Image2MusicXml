@@ -3,7 +3,18 @@
   const LIBRARY = "libreria"; // stesso nome in sw.js
   const MAX_PIXELS = 12e6; // le foto da 48 megapixel non aiutano la lettura e riempiono la memoria
   const PDF_DPI = 250;
-  let state = { status: "preparazione" }, pages = [], engine, reader, preview, booted, assets;
+  let state = { status: "preparazione" }, pages = [], engine, reader, preview, booted, assets, begun, graphics = [];
+
+  const phone = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const wish = new URLSearchParams(location.search).get("gpu"); // ?gpu=0 la esclude, ?gpu=1 la impone
+
+  // Sui telefoni no: la memoria è già al limite
+  const card = (async () => {
+    if (wish === "0" || phone || !navigator.gpu) return false;
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    const emulated = adapter?.info?.isFallbackAdapter || /swiftshader|llvmpipe|basic render/i.test(`${adapter?.info?.architecture} ${adapter?.info?.description}`);
+    return !!adapter && (wish === "1" || !emulated);
+  })().catch(() => false);
 
   function caller(worker) {
     const waiting = new Map();
@@ -38,9 +49,10 @@
 
   async function missing() {
     assets ??= await (await fetch("./assets.json")).json();
+    const useful = (await card) ? assets.library : assets.library.filter(f => !f.gpu);
     if (!self.caches) return [];
     const kept = new Set((await (await caches.open(LIBRARY)).keys()).map(r => new URL(r.url).pathname));
-    return assets.library.filter(f => !kept.has(new URL(f.url, location).pathname));
+    return useful.filter(f => !kept.has(new URL(f.url, location).pathname));
   }
 
   // Scarica una volta sola modelli e librerie, e li conserva per l'uso offline
@@ -68,7 +80,8 @@
     state = { status: "avvio", label: "Avvio il programma…" };
     const channel = new MessageChannel();
     engine = new Worker("./motore.js", { type: "module" });
-    engine.postMessage({ models: assets.models, port: channel.port2 }, [channel.port2]);
+    engine.onmessage = ({ data }) => { graphics = data.graphics; console.debug("Scheda grafica:", JSON.stringify(data)); };
+    engine.postMessage({ models: assets.models, port: channel.port2, gpu: (await card) && assets.gpu, force: wish === "1" }, [channel.port2]);
     const worker = new Worker("./lettore.js", { type: "module" });
     reader = caller(worker);
     // Se il motore cade, il lettore resterebbe ad aspettarlo per sempre
@@ -140,8 +153,10 @@
     await booted;
     const bytes = await Promise.all(sheets.map(async s => new Uint8Array(await s.arrayBuffer())));
     showProgress({ done: 0, total: sheets.length, staves: 0 });
+    begun = performance.now();
     const problem = await reader.ask({ command: "read", pages: bytes }, bytes.map(b => b.buffer));
     if (problem) throw new Error(problem);
+    begun = Math.round((performance.now() - begun) / 1000);
     state = { status: "pronto" };
   }
 
@@ -157,7 +172,10 @@
       return "locale";
     },
     status: async () => state,
-    score: async () => JSON.parse(await reader.ask({ command: "overview" })),
+    score: async () => ({
+      ...JSON.parse(await reader.ask({ command: "overview" })),
+      note: `Letto in ${begun} secondi ${graphics.length ? "con la scheda grafica" : "con il solo processore"}. `,
+    }),
     page: (_, number) => pages[number - 1],
     async generate(_, body) {
       const result = JSON.parse(await reader.ask({ command: "generate", body: JSON.stringify(body) }));
@@ -169,7 +187,6 @@
       const name = `${title.replace(/[^\p{L}\p{N}\-_ ]/gu, "").trim() || "spartito"}.${kind}`;
       const file = new File([await reader.ask({ command: "file", kind })], name, { type: { mid: "audio/midi", mscz: "application/octet-stream", musicxml: "application/xml" }[kind] });
       // Un'app installata su iPhone non ha la cartella dei download: si passa dalla condivisione
-      const phone = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
       if (phone && navigator.canShare?.({ files: [file] })) {
         try { return await navigator.share({ files: [file] }); }
         catch (error) { if (error.name === "AbortError") return; }

@@ -25,9 +25,11 @@ PACKAGE = HERE.parent / "image2musicxml"
 MODULES = HERE / "node_modules"
 PART = 8 * 1024 * 1024  # pezzi piccoli: avanzamento più regolare e meno memoria sul telefono
 FILE_LIMIT = 25 * 1024 * 1024  # limite di Cloudflare Pages per ogni file
+# Modelli che conviene eseguire sulla scheda grafica, con la forma dell'ingresso per scaldarla (null: varia)
+ON_GPU = {"segnet": [1, 3, 320, 320], "encoder": [1, 1, 256, 1280], "PP-OCRv6_det": None}
 PYODIDE_PACKAGES = ["numpy", "opencv-python", "pillow", "shapely", "pyclipper", "pyyaml", "six"]
 # Moduli dell'applicazione che servono nel browser
-OWN_MODULES = ["__init__", "convert", "diagrams", "midi", "mscz", "musicxml", "notation", "reader", "score", "tab"]
+OWN_MODULES = ["__init__", "convert", "diagrams", "faster", "midi", "mscz", "musicxml", "notation", "reader", "score", "tab"]
 
 
 def download(url: str, sha256: str) -> bytes:
@@ -100,6 +102,15 @@ def put(path: str, data: bytes) -> None:
     target.write_bytes(data)
 
 
+def put_parts(data: bytes) -> list[str]:
+    """Scrive un file grande a pezzi, in una cartella che dipende dal contenuto."""
+    folder = f"modelli/{hashlib.sha256(data).hexdigest()[:12]}"
+    parts = [f"./{folder}/{i // PART}.bin" for i in range(0, len(data), PART)]
+    for i, part in enumerate(parts):
+        put(part, data[i * PART : (i + 1) * PART])
+    return parts
+
+
 def build_models(sources: dict, rapidocr: zipfile.ZipFile) -> dict:
     with ThreadPoolExecutor(4) as pool:
         archives = pool.map(lambda m: download(m["url"], m["sha256"]), sources["models"])
@@ -113,12 +124,10 @@ def build_models(sources: dict, rapidocr: zipfile.ZipFile) -> dict:
             found.append((Path(name).stem, "testo", rapidocr.read(name)))
     models = {}
     for name, stage, data in found:
-        folder = f"modelli/{hashlib.sha256(data).hexdigest()[:12]}"
-        parts = []
-        for i in range(0, len(data), PART):
-            parts.append(f"./{folder}/{i // PART}.bin")
-            put(parts[-1], data[i : i + PART])
-        models[name] = {"size": len(data), "stage": stage, "parts": parts, "meta": metadata(data)}
+        models[name] = {"size": len(data), "stage": stage, "parts": put_parts(data), "meta": metadata(data)}
+        for start, dims in ON_GPU.items():
+            if name.startswith(start):
+                models[name]["gpu"] = {"dims": dims}
     return models
 
 
@@ -126,7 +135,7 @@ def build_libraries(sources: dict) -> dict[str, str]:
     """Copia le librerie in lib/<nome>-<versione>; restituisce nome -> cartella."""
     wanted = {
         "pyodide": ("pyodide", ["pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip"]),
-        "onnxruntime": ("onnxruntime-web", ["dist/ort.wasm.min.mjs", "dist/ort-wasm-simd-threaded.mjs", "dist/ort-wasm-simd-threaded.wasm"]),
+        "onnxruntime": ("onnxruntime-web", ["dist/ort.wasm.min.mjs", "dist/ort-wasm-simd-threaded.mjs", "dist/ort-wasm-simd-threaded.wasm", "dist/ort.webgpu.min.mjs", "dist/ort-wasm-simd-threaded.asyncify.mjs"]),
         "verovio": ("verovio", ["dist/verovio.mjs", "dist/verovio-module.mjs"]),
         "pdfjs": ("pdfjs-dist", ["legacy/build/pdf.min.mjs", "legacy/build/pdf.worker.min.mjs"]),
     }
@@ -173,12 +182,17 @@ def main() -> None:
     wheels = {w["name"]: zipfile.ZipFile(io.BytesIO(download(w["url"], w["sha256"]))) for w in sources["wheels"]}
     models = build_models(sources, wheels["rapidocr"])
     folders = build_libraries(sources)
-    library = [
-        {"url": f"./{f.relative_to(DIST).as_posix()}", "size": f.stat().st_size} for f in sorted(DIST.rglob("*")) if f.is_file()
-    ]
+    # La variante di ONNX Runtime per la scheda grafica supera il limite di Cloudflare: va divisa anche lei
+    engine = (MODULES / "onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.wasm").read_bytes()
+    gpu = {"size": len(engine), "parts": put_parts(engine)}
+    library = []
+    for file in sorted(f for f in DIST.rglob("*") if f.is_file()):
+        url = f"./{file.relative_to(DIST).as_posix()}"
+        only_gpu = url in gpu["parts"] or "webgpu" in url or "asyncify" in url
+        library.append({"url": url, "size": file.stat().st_size} | ({"gpu": True} if only_gpu else {}))
 
     put("app.zip", build_program(list(wheels.values())))
-    put("assets.json", json.dumps({"library": library, "models": models}, ensure_ascii=False).encode())
+    put("assets.json", json.dumps({"library": library, "models": models, "gpu": gpu}, ensure_ascii=False).encode())
     for script in ("app.js", "lettore.js", "motore.js", "anteprima.js"):
         text = (SOURCE / script).read_text("utf-8")
         for name, folder in folders.items():
