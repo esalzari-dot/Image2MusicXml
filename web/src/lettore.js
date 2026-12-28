@@ -48,8 +48,13 @@ async function start({ port, models }) {
 
 const commands = {
   start,
-  read({ pages }) {
-    pages.forEach((bytes, i) => python.FS.writeFile(`/lavoro/pagina-${i + 1}.png`, bytes));
+  read({ pages, words }) {
+    pages.forEach((bytes, i) => {
+      python.FS.writeFile(`/lavoro/pagina-${i + 1}.png`, bytes);
+      const text = `/lavoro/pagina-${i + 1}.testo.json`; // può essere rimasto dalla lettura precedente
+      if (words[i]) python.FS.writeFile(text, words[i]);
+      else if (python.FS.analyzePath(text).exists) python.FS.unlink(text);
+    });
     return python.runPython(`browser.read(${pages.length})`);
   },
   overview: () => python.runPython("browser.overview()"),

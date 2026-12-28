@@ -13,6 +13,9 @@ from .score import Score, build_score, chord_label, lyric_notes, lyrics_to_text,
 from .tab import TUNINGS, make_tab, shift_octaves
 
 
+NAVIGATION = ("segno", "to_coda", "jump", "coda", "fine")
+
+
 @dataclass
 class Choices:
     title: str = ""
@@ -20,6 +23,7 @@ class Choices:
     parts: list[dict] = field(default_factory=list)  # nome, programma, ottava per ogni parte
     lyrics: list[dict] = field(default_factory=list)  # riga di sistema, strofa, testo
     chords: list[str | None] = field(default_factory=list)  # nomi corretti, None = togli
+    navigation: dict | None = None  # battute (da 1) di segno, to_coda, jump, coda, fine; None = come letto
     tab_part: int | None = None
     tuning: str = "standard"
     capo: int = 0
@@ -36,6 +40,7 @@ def choices_from(body: dict) -> Choices:
         parts=body.get("parts", []),
         lyrics=body.get("lyrics", []),
         chords=body.get("chords", []),
+        navigation={k: int(v) for k, v in body["navigation"].items() if k in NAVIGATION and v} if "navigation" in body else None,
         tab_part=None if tab_part is None else int(tab_part),
         tuning=tuning,
         capo=min(12, max(0, int(body.get("capo") or 0))),
@@ -63,12 +68,13 @@ def systems_of(score: Score) -> list[tuple[int, int]]:
 def describe(score: Score) -> dict:
     """Riassunto per l'interfaccia: tutto quello che si può controllare o correggere."""
     lyrics = []
-    if score.lyrics_part is not None:
+    # Una riga anche dove non è stato letto niente, così il testo si può sempre scrivere a mano
+    for part_no in score.lyrics_parts or ([0] if score.parts else []):
         for first, count in systems_of(score):
-            notes = lyric_notes(score, score.lyrics_part, first, count)
-            for verse in sorted({v for n in notes for v in n.lyrics}):
+            notes = lyric_notes(score, part_no, first, count)
+            for verse in sorted({v for n in notes for v in n.lyrics} | ({1} if notes else set())):
                 text = lyrics_to_text(notes, verse)
-                lyrics.append({"first": first, "count": count, "verse": verse, "text": text, "notes": len(notes)})
+                lyrics.append({"part": part_no, "first": first, "count": count, "verse": verse, "text": text, "notes": len(notes)})
     return {
         "title": score.title,
         "tempo": score.tempo,
@@ -85,12 +91,33 @@ def describe(score: Score) -> dict:
             for p in score.parts
         ],
         "chords": [
-            {"measure": c.measure + 1, "beat": f"{float(c.beat) + 1:g}", "name": chord_label(c.chord), "diagram": c.diagram}
+            {"measure": c.measure + 1, "beat": f"{float(c.beat) + 1:g}", "name": chord_label(c.chord, score.italian), "diagram": c.diagram}
             for c in score.chords
         ],
         "lyrics": lyrics,
+        "navigation": {key: number + 1 for key, number in score.navigation.items()},
         "warnings": score.warnings,
     }
+
+
+def _set_navigation(score: Score, wanted: dict[str, int]) -> None:
+    """I ritorni scritti a mano; quelli che non portano da nessuna parte vengono segnalati e ignorati."""
+    nav = {key: number - 1 for key, number in wanted.items()}
+    if any(not 0 <= n < len(score.info) for n in nav.values()):
+        score.warn(None, f"Segno e coda: le battute vanno da 1 a {len(score.info)}. Ho lasciato quelle lette")
+        return
+    score.navigation = nav
+    if not nav:
+        return
+    if "jump" not in nav:
+        score.warn(None, "Segno e coda: manca la battuta in cui si torna indietro (D.S. o D.C.)")
+        score.navigation = {}
+    elif nav.get("segno", 0) > nav["jump"]:
+        score.warn(nav["jump"], "Il segno viene dopo il D.S.: controlla le battute")
+        score.navigation = {}
+    elif ("coda" in nav) != ("to_coda" in nav) or ("coda" in nav and nav["coda"] <= nav["to_coda"]):
+        score.warn(nav["jump"], "Per la coda servono sia la battuta da cui si salta sia quella, più avanti, in cui comincia")
+        score.navigation = {k: v for k, v in nav.items() if k not in ("coda", "to_coda")}
 
 
 def apply_choices(pages: list[dict], choices: Choices) -> Score:
@@ -101,18 +128,22 @@ def apply_choices(pages: list[dict], choices: Choices) -> Score:
         part.name = wanted.get("name") or part.name
         part.program = int(wanted.get("program", part.program))
         part.transpose = 12 * int(wanted.get("octave", part.transpose // 12))
-    if score.lyrics_part is not None:
-        for line in choices.lyrics:
-            notes = lyric_notes(score, score.lyrics_part, int(line["first"]), int(line["count"]))
-            extra = text_to_lyrics(notes, int(line["verse"]), line["text"])
-            if extra:
-                score.warn(int(line["first"]), f"Testo: {extra} sillabe in più rispetto alle note")
+    for line in choices.lyrics:
+        part_no = int(line.get("part", score.lyrics_part or 0))
+        if not 0 <= part_no < len(score.parts):
+            raise ValueError("il testo indica un pentagramma che non esiste")
+        notes = lyric_notes(score, part_no, int(line["first"]), int(line["count"]))
+        extra = text_to_lyrics(notes, int(line["verse"]), line["text"])
+        if extra:
+            score.warn(int(line["first"]), f"Testo: {extra} sillabe in più rispetto alle note")
+    if choices.navigation is not None:
+        _set_navigation(score, choices.navigation)
     if choices.chords:
         kept = []
         for symbol, name in zip(score.chords, choices.chords):
             if name is None:
                 continue
-            if name.strip() and name.strip() != chord_label(symbol.chord):
+            if name.strip() and name.strip() != chord_label(symbol.chord, score.italian):
                 chord = parse_chord(name)
                 if chord is None:
                     score.warn(symbol.measure, f"«{name}» non è un accordo che conosco: ho lasciato quello letto")

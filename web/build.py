@@ -29,7 +29,7 @@ FILE_LIMIT = 25 * 1024 * 1024  # limite di Cloudflare Pages per ogni file
 ON_GPU = {"segnet": [1, 3, 320, 320], "encoder": [1, 1, 256, 1280], "PP-OCRv6_det": None}
 PYODIDE_PACKAGES = ["numpy", "opencv-python", "pillow", "shapely", "pyclipper", "pyyaml", "six"]
 # Moduli dell'applicazione che servono nel browser
-OWN_MODULES = ["__init__", "convert", "diagrams", "faster", "midi", "mscz", "musicxml", "notation", "reader", "score", "tab"]
+OWN_MODULES = ["__init__", "convert", "diagrams", "faster", "midi", "mscz", "musicxml", "notation", "reader", "score", "signs", "tab"]
 
 
 def download(url: str, sha256: str) -> bytes:

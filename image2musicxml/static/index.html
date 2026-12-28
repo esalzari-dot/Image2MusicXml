@@ -17,7 +17,7 @@ header p{margin:0;color:var(--soft)}
 main{padding:24px;max-width:1500px;margin:auto}
 button,select,input,textarea{font:inherit;color:inherit}
 button,.button{background:var(--accent);color:var(--accent-ink);border:0;border-radius:6px;padding:10px 16px;min-height:44px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
-button.plain{background:none;color:var(--accent);border:1px solid var(--line)}
+button.plain,.button.plain{background:none;color:var(--accent);border:1px solid var(--line)}
 button:disabled{opacity:.5;cursor:default}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 input,select{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-height:42px;max-width:100%}
@@ -25,7 +25,11 @@ input,select{background:var(--card);border:1px solid var(--line);border-radius:6
 #drop.over{border-color:var(--accent)}
 #drop p{color:var(--soft);margin:8px 0 20px}
 #files{list-style:none;padding:0;margin:20px 0}
-#files li{padding:4px 0}
+#files li{display:flex;align-items:center;gap:8px;padding:6px 0;text-align:left}
+#files img,#files .kind{width:44px;height:56px;object-fit:cover;border:1px solid var(--line);border-radius:4px;flex:none;display:grid;place-items:center;font-size:.8rem}
+#files .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#files button{padding:0 12px}
+button:disabled{opacity:.35;cursor:default}
 #error{color:var(--warn);font-weight:600}
 #wait{max-width:760px;margin:60px auto;text-align:center}
 progress{width:100%;height:10px;accent-color:var(--accent)}
@@ -70,10 +74,10 @@ fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-
 <div id="start">
   <div id="drop">
     <h2>Trascina qui le pagine dello spartito</h2>
-    <p>Foto, immagini o PDF. Più pagine: scegli i file nell'ordine giusto.</p>
+    <p>Foto, immagini o PDF. Più pagine: sceglile insieme o aggiungile una alla volta.</p>
     <button id="pick" type="button">Scegli i file</button>
-    <input id="input" type="file" multiple accept="image/*,.pdf" hidden>
-    <ul id="files"></ul>
+    <input id="input" type="file" multiple accept="image/*,application/pdf" hidden>
+    <ol id="files" aria-label="Pagine scelte, nell'ordine di lettura"></ol>
     <button id="go" type="button" hidden>Leggi lo spartito</button>
     <p id="error" role="alert"></p>
     <p class="hint" id="notice" style="margin:14px auto 0"></p>
@@ -91,10 +95,11 @@ fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-
     </div>
     <div>
       <section>
+        <h2>Scarica</h2>
         <div class="downloads">
-          <a class="button" data-kind="mscz">Scarica MuseScore</a>
-          <a class="button" data-kind="mid">Scarica MIDI</a>
-          <a class="button" data-kind="musicxml">Scarica MusicXML</a>
+          <a class="button" data-kind="mscz">MuseScore (.mscz)</a>
+          <a class="button" data-kind="mid">MIDI (.mid)</a>
+          <a class="button plain" data-kind="musicxml">MusicXML</a>
           <button class="plain" id="again" type="button">Nuovo spartito</button>
         </div>
         <p class="hint" id="state" role="status" style="margin-top:8px"></p>
@@ -121,6 +126,11 @@ fieldset .choice{display:flex;gap:10px;align-items:center;color:var(--ink);font-
         <p class="hint">Puoi correggere il nome. Il diagramma resta com'è stampato sullo spartito.</p>
         <div class="chords" id="chords"></div>
       </section>
+      <section>
+        <h2>Segno e coda</h2>
+        <p class="hint">Numeri di battuta, contati dall'inizio. Lascia vuoto quello che non c'è; senza segno, il ritorno è dall'inizio (D.C.).</p>
+        <div class="row" id="navigation"></div>
+      </section>
       <section id="lyricBox" hidden>
         <h2>Testo</h2>
         <p class="hint">Una sillaba per nota: il trattino unisce le sillabe della stessa parola, <b>_</b> salta una nota.</p>
@@ -139,13 +149,26 @@ const INSTRUMENTS=[[0,"Pianoforte"],[24,"Chitarra classica"],[25,"Chitarra acust
 let files=[],job=null,data=null,timer=null,ticket=0;
 
 function show(name){for(const id of ["start","wait","work"])$(id).hidden=id!==name}
-function choose(list){files=[...list];$("files").replaceChildren(...files.map(f=>el("li",{textContent:f.name})));$("go").hidden=!files.length;$("error").textContent=""}
+// Ogni scelta si aggiunge alle precedenti: sul telefono la fotocamera dà una foto alla volta
+function listFiles(){
+  const move=(i,j)=>{[files[i],files[j]]=[files[j],files[i]];listFiles()};
+  const small=(text,label,action,off)=>{const b=el("button",{type:"button",className:"plain",textContent:text,disabled:!!off,onclick:action});b.setAttribute("aria-label",label);return b};
+  $("files").replaceChildren(...files.map((f,i)=>{
+    const picture=f.type.startsWith("image/")?el("img",{src:f.preview??=URL.createObjectURL(f),alt:""}):el("span",{className:"kind",textContent:"PDF"});
+    return el("li",{},picture,el("span",{className:"name",textContent:f.name}),
+      small("↑",`Sposta prima ${f.name}`,()=>move(i,i-1),!i),small("↓",`Sposta dopo ${f.name}`,()=>move(i,i+1),i===files.length-1),
+      small("✕",`Togli ${f.name}`,()=>{URL.revokeObjectURL(files.splice(i,1)[0].preview);listFiles()}));
+  }));
+  $("go").hidden=!files.length;$("go").textContent=files.length>1?`Leggi lo spartito (${files.length} file)`:"Leggi lo spartito";
+  $("pick").textContent=files.length?"Aggiungi altre pagine":"Scegli i file";$("pick").classList.toggle("plain",!!files.length);
+}
+function choose(list){files.push(...list);$("error").textContent="";listFiles()}
 $("pick").onclick=()=>$("input").click();
-$("input").onchange=e=>choose(e.target.files);
+$("input").onchange=e=>{choose([...e.target.files]);e.target.value=""};
 $("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over")};
 $("drop").ondragleave=()=>$("drop").classList.remove("over");
 $("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");choose(e.dataTransfer.files)};
-$("again").onclick=()=>{clearTimeout(timer);ticket++;history.replaceState(null,"",location.pathname);$("input").value="";choose([]);show("start")};
+$("again").onclick=()=>{clearTimeout(timer);ticket++;history.replaceState(null,"",location.pathname);files.forEach(f=>URL.revokeObjectURL(f.preview));files=[];$("error").textContent="";listFiles();show("start")};
 
 async function call(url,options){
   let response;
@@ -218,10 +241,15 @@ function build(){
     remove.onclick=()=>{const off=box.classList.toggle("off");remove.textContent=off?"Rimetti":"Togli";later()};
     return box;
   }));
+  $("navigation").replaceChildren(...[["segno","Segno 𝄋"],["jump","D.S. / D.C. (fine di)"],["to_coda","To Coda (fine di)"],["coda","Coda 𝄌"],["fine","Fine"]].map(([key,text])=>{
+    const input=el("input",{type:"number",min:1,max:data.measures.length,value:data.navigation[key]??""});input.dataset.key=key;input.style.width="100px";
+    return el("label",{},text,el("br"),input);
+  }));
+  const singers=new Set(data.lyrics.map(l=>l.part)).size;
   $("lyricBox").hidden=!data.lyrics.length;
   $("lyrics").replaceChildren(...data.lyrics.map(l=>{
-    const input=el("input",{value:l.text});input.setAttribute("aria-label",`Testo dalla battuta ${l.first+1}`);
-    return el("div",{className:"line"},el("label",{textContent:`batt. ${l.first+1}`+(l.verse>1?` (${l.verse}ª)`:"")}),input);
+    const input=el("input",{value:l.text,placeholder:"nessun testo letto"});input.setAttribute("aria-label",`Testo di ${data.parts[l.part].name} dalla battuta ${l.first+1}`);
+    return el("div",{className:"line"},el("label",{textContent:(singers>1?data.parts[l.part].name+", ":"")+`batt. ${l.first+1}`+(l.verse>1?` (${l.verse}ª)`:"")}),input);
   }));
 }
 $("work").addEventListener("input",()=>{const v=document.querySelector("[name=tab]:checked").value;$("tabMore").hidden=v==="-1";later()});
@@ -233,8 +261,9 @@ function choices(){
     title:$("title").value,tempo:+$("tempo").value||null,
     tab_part:tab<0?null:tab,tuning:$("tuning").value,capo:+$("capo").value,
     parts:[...$("parts").children].map(r=>({name:r.children[0].value,program:+r.children[1].value,octave:+r.children[2].value})),
+    navigation:Object.fromEntries([...$("navigation").querySelectorAll("input")].map(i=>[i.dataset.key,+i.value||0])),
     chords:[...$("chords").children].map(c=>c.classList.contains("off")?null:c.querySelector("input").value),
-    lyrics:[...$("lyrics").children].map((r,i)=>({first:data.lyrics[i].first,count:data.lyrics[i].count,verse:data.lyrics[i].verse,text:r.querySelector("input").value})),
+    lyrics:[...$("lyrics").children].map((r,i)=>({part:data.lyrics[i].part,first:data.lyrics[i].first,count:data.lyrics[i].count,verse:data.lyrics[i].verse,text:r.querySelector("input").value})),
   };
 }
 async function generate(){

@@ -173,6 +173,32 @@ def _event(voice: ET.Element, event: Event, number: int, part: Part, links: dict
             _add(element, "string", len(part.tuning) - 1 - note.string)
 
 
+def _navigation(measure: ET.Element, number: int, nav: dict[str, int]) -> None:
+    """Segno, coda e ritorni: MuseScore li segue anche nell'ascolto."""
+    for key, style, text, label in (
+        ("segno", "Repeat Text Left", "segno", "segno"),
+        ("coda", "Repeat Text Left", "coda", "codab"),
+        ("to_coda", "Repeat Text Right", None, "coda"),
+        ("fine", "Repeat Text Right", None, "fine"),
+    ):
+        if nav.get(key) == number:
+            marker = _add(measure, "Marker")
+            _add(marker, "style", style)
+            if text:
+                _add(_add(marker, "text"), "sym", text)
+            else:
+                _add(marker, "text", "To Coda" if key == "to_coda" else "Fine")
+            _add(marker, "label", label)
+    if nav.get("jump") == number:
+        end = "coda" if "coda" in nav else "fine" if "fine" in nav else "end"
+        jump = _add(measure, "Jump")
+        _add(jump, "style", "Repeat Text Right")
+        _add(jump, "text", ("D.S." if "segno" in nav else "D.C.") + {"coda": " al Coda", "fine": " al Fine", "end": ""}[end])
+        _add(jump, "jumpTo", "segno" if "segno" in nav else "start")
+        _add(jump, "playUntil", end)
+        _add(jump, "continueAt", "codab" if end == "coda" else "")
+
+
 def _staff(score_element: ET.Element, staff_id: int, part: Part, score: Score, first: bool) -> None:
     staff = _add(score_element, "Staff", id=str(staff_id))
     if first and score.title:
@@ -192,6 +218,8 @@ def _staff(score_element: ET.Element, staff_id: int, part: Part, score: Score, f
             _add(measure, "startRepeat")
         if info.repeat_end:
             _add(measure, "endRepeat", 2)
+        if first:
+            _navigation(measure, number, score.navigation)
         for index, own in enumerate(voices(part.measures[number])):
             voice = _add(measure, "voice")
             chords: list[ChordSymbol] = []
@@ -289,6 +317,9 @@ def score_xml(score: Score) -> bytes:
         ("pageEvenLeftMargin", 0.393701), ("pageOddLeftMargin", 0.393701), ("fretNumMag", 2), ("Spatium", 1.3),
     ):  # fmt: skip
         _add(style, tag, value)
+    if score.italian:
+        _add(style, "useStandardNoteNames", 0)
+        _add(style, "useSolfeggioNoteNames", 1)
     if score.title:
         _add(element, "metaTag", score.title, name="workTitle")
     staff_id, i = 1, 0

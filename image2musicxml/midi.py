@@ -12,16 +12,37 @@ from .score import MeasureInfo, Score, chord_label
 TICKS = 480
 
 
-def playback_order(info: list[MeasureInfo]) -> list[int]:
-    """Battute nell'ordine in cui si suonano, con ritornelli e finali 1/2.
+def playback_order(info: list[MeasureInfo], navigation: dict[str, int] | None = None) -> list[int]:
+    """Battute nell'ordine in cui si suonano, con ritornelli, finali 1/2, D.S./D.C., coda e fine.
+
+    Dopo un D.S. o D.C. i ritornelli non si ripetono più e si prende l'ultimo finale, come d'uso.
 
     Tollera i segni incompleti: senza inizio si riparte dall'ultimo ritornello o dall'inizio.
     """
     order: list[int] = []
     start, i, turn = 0, 0, 1
     done: set[int] = set()
+    nav = navigation or {}
+    returned = False  # siamo nel tratto rifatto dopo il D.S.
+    jumped = False
     while i < len(info) and len(order) < 20 * len(info) + 1:
         measure = info[i]
+        if returned:
+            last = i
+            while measure.volta and last + 1 < len(info) and info[last + 1].volta:
+                last += 1
+            if measure.volta and measure.volta != max(m.volta for m in info[i : last + 1]):
+                i += 1
+                continue
+            order.append(i)
+            if i == nav.get("fine"):
+                break
+            if i == nav.get("to_coda") and nav.get("coda", -1) > i:
+                i, returned = nav["coda"], False
+                start, turn = i, 1
+                continue
+            i += 1
+            continue
         if measure.repeat_start and i != start:
             start, turn = i, 1
         if measure.volta and measure.volta != turn and any(m.volta == turn for m in info[i:]):
@@ -33,6 +54,9 @@ def playback_order(info: list[MeasureInfo]) -> list[int]:
             turn += 1
             i = start
             continue
+        if i == nav.get("jump") and not jumped:
+            i, returned, jumped = nav.get("segno", 0), True, True
+            continue
         if measure.repeat_end:
             start, turn = i + 1, 1
         elif measure.volta and (i + 1 == len(info) or info[i + 1].volta != measure.volta) and not measure.repeat_end:
@@ -42,7 +66,7 @@ def playback_order(info: list[MeasureInfo]) -> list[int]:
 
 
 def write_midi(score: Score, path: Path) -> None:
-    order = playback_order(score.info)
+    order = playback_order(score.info, score.navigation)
     starts, now = [], F(0)
     for i in order:
         starts.append(now)
@@ -66,7 +90,7 @@ def write_midi(score: Score, path: Path) -> None:
             last_key = info.key
         for chord in score.chords:
             if chord.measure == i and chord.chord:
-                control.append((at + chord.beat, 2, mido.MetaMessage("marker", text=chord_label(chord.chord))))
+                control.append((at + chord.beat, 2, mido.MetaMessage("marker", text=chord_label(chord.chord, score.italian))))
     file.tracks.append(_track(control))
 
     channels = [c for c in range(16) if c != 9]

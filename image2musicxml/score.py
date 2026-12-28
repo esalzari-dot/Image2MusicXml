@@ -5,13 +5,12 @@ from __future__ import annotations
 import itertools
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction as F
 
-from .reader import line_y, matches_diagram, parse_chord
+from .reader import LATIN, SEMITONES, line_y, matches_diagram, parse_chord, phrases
 
 STEPS = "CDEFGAB"
-SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 LIFT = {"#": 1, "##": 2, "b": -1, "bb": -2}
 ELISION = "\u203f"
 
@@ -96,8 +95,15 @@ class Score:
     info: list[MeasureInfo] = field(default_factory=list)
     parts: list[Part] = field(default_factory=list)
     chords: list[ChordSymbol] = field(default_factory=list)
-    lyrics_part: int | None = None
+    lyrics_parts: list[int] = field(default_factory=list)
+    # Battute di segno, to_coda, jump (D.S. o D.C.), coda, fine: si salta alla fine di jump e di to_coda
+    navigation: dict[str, int] = field(default_factory=dict)
+    italian: bool = False  # accordi scritti Do, Re, Mi: i nomi restano così
     warnings: list[dict] = field(default_factory=list)
+
+    @property
+    def lyrics_part(self) -> int | None:
+        return self.lyrics_parts[0] if self.lyrics_parts else None
 
     def warn(self, measure: int | None, text: str) -> None:
         self.warnings.append({"measure": None if measure is None else measure + 1, "text": text})
@@ -208,6 +214,17 @@ class _StaffReader:
     def events(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F]:
         for hand, clef in measure.clefs:
             self.clef_octave[hand] = -1 if clef.endswith("8vb") else 1 if clef.endswith("8va") else 0
+        result = self._best_layout(measure, nominal)
+        if result[1] > nominal:
+            for repaired in _completed_triplets(measure):
+                saved = dict(self.shift)
+                again = self._best_layout(repaired, nominal)
+                if again[1] == nominal:
+                    return again
+                self.shift = saved
+        return result
+
+    def _best_layout(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F]:
         # Con più voci la nota dopo può partire quando finisce la più corta ancora in corso,
         # oppure subito dopo la più corta del gruppo: si tiene la lettura che riempie la battuta.
         readings = []
@@ -266,6 +283,26 @@ class _StaffReader:
         return hands, total
 
 
+def _completed_triplets(measure: _Measure):
+    """Battute corrette in cui la nota accanto a una terzina incompleta è anch'essa di terzina.
+
+    Capita quando il 3 è lontano dalla testa: semiminima + croma di terzina letta come semiminima normale.
+    """
+    swap = {"4": "6", "8": "12"}
+    for hand in (0, 1):
+        own = [i for i, g in enumerate(measure.groups) if any(_hand(t) == hand and "_" in t[0] for t in g)]
+        kinds = [{t[0].split("_")[1] for t in measure.groups[i] if _hand(t) == hand and "_" in t[0]} for i in own]
+        for place, kind in enumerate(kinds):
+            beside = kinds[max(0, place - 1) : place] + kinds[place + 1 : place + 2]
+            if not kind & set(swap) or not any(k & {"6", "12", "24"} for k in beside):
+                continue
+            groups = list(measure.groups)
+            groups[own[place]] = [
+                [re.sub(r"_(4|8)$", lambda m: "_" + swap[m[1]], t[0]), *t[1:]] if _hand(t) == hand else t for t in groups[own[place]]
+            ]
+            yield replace(measure, groups=groups)
+
+
 def _assign_voices(events: list[Event]) -> None:
     """La prima voce libera, partendo dalle note più corte: quelle lunghe finiscono nella seconda."""
     free: list[F] = []
@@ -304,11 +341,14 @@ def _signature(staff: dict) -> dict:
     }
 
 
-def _slots(staves: list[dict], layout: list[dict]) -> tuple[int, ...]:
-    """A quali parti corrispondono i pentagrammi di un sistema che ne mostra di meno."""
-    own = [_signature(s) for s in staves]
+def _all_slots(systems: list, layout: list[dict]) -> list[tuple[int, ...]]:
+    """A quali parti corrispondono i pentagrammi di ogni sistema, anche quando ne mostra di meno.
 
-    def cost(slots: tuple[int, ...]) -> float:
+    I sistemi consecutivi fatti allo stesso modo si decidono insieme: le voci non si scambiano a ogni riga.
+    """
+    signatures = [[_signature(s) for s in staves] for _, staves in systems]
+
+    def cost(own: list[dict], slots: tuple[int, ...]) -> float:
         total = 0.0
         for a, slot in zip(own, slots):
             b = layout[slot]
@@ -318,7 +358,20 @@ def _slots(staves: list[dict], layout: list[dict]) -> tuple[int, ...]:
             total -= 0.01 * slot
         return total
 
-    return min(itertools.combinations(range(len(layout)), len(own)), key=cost)
+    def silent_after(number: int) -> set[int]:
+        """Parti che nel sistema completo dopo questi cominciano con una pausa: probabilmente tacevano già prima."""
+        if number >= len(systems) or len(systems[number][1]) != len(layout):
+            return set()
+        starts = [next((t[0] for t in staff["tokens"] if t[0].startswith(("note", "rest", "measureRest"))), "") for staff in systems[number][1]]
+        return {slot for slot, start in enumerate(starts) if start.startswith(("rest", "measureRest"))}
+
+    result: list[tuple[int, ...]] = []
+    for _, run in itertools.groupby(signatures, key=lambda own: [s["grand"] for s in own]):
+        alike = list(run)
+        silent = silent_after(len(result) + len(alike))
+        options = itertools.combinations(range(len(layout)), len(alike[0]))
+        result += [min(options, key=lambda slots: sum(cost(own, slots) for own in alike) + 2 * len(alike) * len(silent & set(slots)))] * len(alike)
+    return result
 
 
 def _align_heads(staff: dict, events: list[tuple[Event, str]]) -> None:
@@ -480,8 +533,9 @@ def build_score(pages: list[dict], title: str = "") -> Score:
     last_volta = -9
     placed_systems = []
     guessed = _guess_time(systems)
+    all_slots = _all_slots(systems, layout)
     for system_no, (page_no, staves) in enumerate(systems):
-        slots = _slots(staves, layout) if len(staves) < len(layout) else tuple(range(len(layout)))
+        slots = all_slots[system_no]
         split = {slot: _split_measures(staff["tokens"]) for slot, staff in zip(slots, staves)}
         counts = Counter(len(m) for m in split.values())
         count = max(counts, key=lambda c: (counts[c], c))
@@ -558,7 +612,8 @@ def build_score(pages: list[dict], title: str = "") -> Score:
             part.clefs[0] = "G2" if first_shown is None else part.clefs.pop(first_shown)
         _pad(part, score.info)
         _fit_ties(part)
-    _place_lyrics(score, pages, placed_systems, offsets)
+    used = _find_navigation(score, pages, placed_systems)
+    _place_lyrics(score, pages, placed_systems, offsets, used)
     _place_chords(score, pages, placed_systems, offsets)
     _name_parts(score, layout, offsets)
     return score
@@ -711,7 +766,7 @@ def _syllables(words: list[dict]) -> list[dict]:
     out: list[dict] = []
     hyphen = False
     for word in sorted(words, key=lambda w: w["x0"]):
-        text = word["text"].replace("—", "-").replace("–", "-")
+        text = word["text"].replace("—", "-").replace("–", "-").replace("·", "-")
         step = (word["x1"] - word["x0"]) / max(1, len(text))
         core = text.rstrip("_ ")
         start = None
@@ -834,10 +889,126 @@ def _match(syllables: list[dict], notes: list[Event], unit: float) -> None:
         j -= 1
 
 
-def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[int]) -> None:
+def _find_navigation(score: Score, pages: list[dict], systems: list) -> set[int]:
+    """Segno, coda, D.S. e D.C.; restituisce le parole usate (id), che così non finiscono nel testo cantato."""
+    used: set[int] = set()
+    marks: dict[str, list[int]] = {k: [] for k in ("segno", "to_coda", "jump", "coda", "fine")}
+    ending, from_segno = "", False
+
+    def place(page_no: int, x: float, y: float):
+        """Sistema a cui appartiene un segno e indice della battuta che lo contiene."""
+        best = None
+        for number, staves, _, first, count in systems:
+            top, bottom = staves[0], staves[-1]
+            if number == page_no and line_y(top, x, 0) - 14 * top["unit"] < y < line_y(bottom, x, -1):
+                best = (staves[0]["unit"], first, count)  # l'ultimo che va bene: quello subito sotto il segno
+        if best is None:
+            return None
+        unit, first, count = best
+        lefts = [score.info[n].box[1] for n in range(first, first + count)]
+        inside = max(0, sum(left <= x for left in lefts) - 1)
+        return unit, first, lefts, score.info[first + count - 1].box[3], inside
+
+    def begins_at(page_no: int, x: float, y: float) -> int | None:
+        at = place(page_no, x, y)
+        if at is None:
+            return None
+        unit, first, lefts, right, inside = at
+        end = lefts[inside + 1] if inside + 1 < len(lefts) else right
+        # Vicino alla stanghetta che segue, il segno riguarda la battuta dopo
+        return first + inside + (end - x < min(x - lefts[inside], 4 * unit))
+
+    def ends_at(page_no: int, group: list[dict]) -> int | None:
+        x0, x1 = group[0]["x0"], group[-1]["x1"]
+        at = place(page_no, (x0 + x1) / 2, group[0]["y"])
+        if at is None:
+            return None
+        unit, first, lefts, right, inside = at
+        end = lefts[inside + 1] if inside + 1 < len(lefts) else right
+        # Una scritta che comincia proprio sulla stanghetta parla della battuta appena finita
+        starts_here = abs(x0 - lefts[inside]) < 1.5 * unit and x1 < (lefts[inside] + end) / 2
+        return first + inside - (starts_here and first + inside > 0)
+
+    def add(kind: str, number: int | None) -> None:
+        if number is not None and 0 <= number < len(score.info):
+            marks[kind].append(number)
+
+    for page_no, page in enumerate(pages):
+        groups = [(re.sub(r"[^a-zàèéìòù]", "", "".join(w["text"] for w in g).lower()), g) for g in phrases(page["words"])]
+        near_text: list[tuple[str, list[dict]]] = []
+        for text, group in groups:
+            kind = None
+            if re.fullmatch(r"(to|alla|a)coda", text):
+                kind = "to_coda"
+            elif re.fullmatch(r"(ds|dalsegno)(al.*)?", text):
+                kind, from_segno = "jump", True
+            elif re.fullmatch(r"(dc|dacapo)(al.*)?", text):
+                kind = "jump"
+            elif text == "fine" and group[0]["text"].startswith("F"):
+                kind = "fine"
+            elif text == "coda" and group[0]["text"].startswith("C"):
+                kind = "coda"
+            if kind is None or place(page_no, group[0]["x0"], group[0]["y"]) is None:
+                continue
+            words = list(group)
+            if kind == "jump":
+                for other, more in groups:  # "al coda" può stare sulla riga sotto
+                    size = group[0]["h"]
+                    close = 0 < more[0]["y"] - group[0]["y"] < 2.5 * size and more[0]["x0"] < group[-1]["x1"] + size and more[-1]["x1"] > group[0]["x0"] - size
+                    if close and re.fullmatch(r"al(la)?(coda|fine).*", other):
+                        text += other
+                        words += more
+                ending = "coda" if "coda" in text else "fine" if "fine" in text else ending
+            used.update(id(w) for w in words)
+            near_text.append((kind, group))
+            add(kind, begins_at(page_no, group[0]["x0"], group[0]["y"]) if kind == "coda" else ends_at(page_no, group))
+        for sign in page.get("signs", []):
+            beside = any(
+                kind == "to_coda" and abs(g[0]["y"] - sign["y"]) < 2.5 * g[0]["h"]
+                and g[0]["x0"] - 3 * g[0]["h"] < sign["x"] < g[-1]["x1"] + 3 * g[0]["h"]
+                for kind, g in near_text
+            )  # fmt: skip
+            if not (sign["kind"] == "coda" and beside):
+                add(sign["kind"], begins_at(page_no, sign["x"], sign["y"]))
+    if not marks["jump"]:
+        return used
+    jump = max(marks["jump"])
+    nav = {"jump": jump}
+    before = [n for n in marks["segno"] if n <= jump]
+    if before:
+        nav["segno"] = before[0]
+    elif from_segno:
+        score.warn(jump, "C'è un D.S. ma non trovo il segno 𝄋: scrivi tu a quale battuta si torna")
+    if ending != "fine":
+        codas = sorted(set(marks["coda"]))
+        leave = [n for n in marks["to_coda"] if n < jump]
+        if not leave and len(codas) > 1 and codas[0] <= jump:
+            leave = [codas[0] - 1]  # due simboli di coda e nessuna scritta: il primo è l'uscita
+        if leave:
+            nav["to_coda"] = leave[0]
+            arrive = [n for n in codas if n > jump] or [n for n in codas if n > leave[0] + 1]
+            # Se il simbolo non si legge, la coda è di solito subito dopo il D.S.
+            nav["coda"] = arrive[0] if arrive else min(jump + 1, len(score.info) - 1)
+        elif ending == "coda":
+            score.warn(jump, "C'è un «al coda» ma non trovo il punto da cui saltare: scrivilo tu fra i ritorni")
+    if ending == "fine" and marks["fine"]:
+        nav["fine"] = marks["fine"][0]
+    if "segno" in nav or not from_segno:
+        score.navigation = nav
+    return used
+
+
+def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[int], used_words: set[int]) -> None:
     rows: dict[int, list] = {}
     for system_no, (page_no, staves, slots, first, count) in enumerate(systems):
-        words = pages[page_no]["words"]
+        page = pages[page_no]
+        boxes = [c["diagram"]["box"] for c in page["chords"] if c["diagram"] and "box" in c["diagram"]]
+        # Solo parole vere: l'OCR scambia accordi ribattuti e parentesi per caratteri di altri alfabeti
+        words = [
+            w for w in page["words"]
+            if id(w) not in used_words and (LATIN.search(w["text"]) or w["text"].strip("_ ") in ("-", "–", "—"))
+            and not any(b[0] - (b[2] - b[0]) < (w["x0"] + w["x1"]) / 2 < b[2] + (b[2] - b[0]) and b[1] - 2 * (b[2] - b[0]) < w["y"] < b[3] for b in boxes)
+        ]  # fmt: skip
         for position, (staff, slot) in enumerate(zip(staves, slots)):
             unit = staff["unit"]
             following = staves[position + 1] if position + 1 < len(staves) else None
@@ -866,17 +1037,32 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
                 names = sum(parse_chord(w["text"]) is not None for w in line_words)
                 if names == len(line_words) or (names >= 3 and names >= 0.7 * len(line_words)):
                     continue
-                rows.setdefault(offsets[slot], []).append((system_no, line_words, first, count, unit))
+                if not any(LATIN.search(w["text"]) for w in line_words):
+                    continue
+                distance = sum(b for b, _ in line) / len(line)
+                rows.setdefault(offsets[slot], []).append((system_no, line_words, first, count, unit, distance))
     if not rows:
         return
-    weight = {p: sum(len(w["text"]) for _, ws, *_ in r for w in ws) for p, r in rows.items()}
-    part_no = max(weight, key=weight.get)
-    if weight[part_no] < 6:
+    weight = {p: sum(len(LATIN.findall(w["text"])) for _, ws, *_ in r for w in ws) for p, r in rows.items()}
+    main = max(weight, key=weight.get)
+    if weight[main] < 6:
         return
-    score.lyrics_part = part_no
+
+    def usual(part_no: int) -> float:
+        distances = sorted(r[5] for r in rows[part_no])
+        return distances[len(distances) // 2]
+
+    # Più voci possono avere ciascuna il suo testo, scritto alla stessa distanza dal pentagramma
+    score.lyrics_parts = sorted(p for p in rows if p == main or (weight[p] >= 6 and abs(usual(p) - usual(main)) < 2.5))
+    for part_no in score.lyrics_parts:
+        _sing(score, part_no, rows[part_no])
+
+
+def _sing(score: Score, part_no: int, rows: list[tuple]) -> None:
+    """Mette sotto le note di una parte le righe di testo trovate."""
     verse = 0
     last_system = None
-    for system_no, words, first, count, unit in rows[part_no]:
+    for system_no, words, first, count, unit, _ in rows:
         verse = verse + 1 if system_no == last_system else 1
         last_system = system_no
         syllables = _syllables(words)
@@ -970,15 +1156,23 @@ def _place_chords(score: Score, pages: list[dict], systems: list, offsets: list[
                 score.warn(number, "C'è un diagramma di accordo di cui non leggo il nome: scrivilo tu nell'elenco degli accordi")
             elif item["diagram"]:
                 if not matches_diagram(item["chord"], item["diagram"]):
-                    score.warn(number, f"Il diagramma non corrisponde al nome dell'accordo «{chord_label(item['chord'])}»: controllalo")
+                    score.warn(number, f"Il diagramma non corrisponde al nome dell'accordo «{item['text'] or chord_label(item['chord'])}»: controllalo")
     score.chords.sort(key=lambda c: (c.measure, c.beat))
+    names = [c.text for c in score.chords if c.chord]
+    score.italian = 2 * sum(bool(re.match("do|re|mi|fa|sol|la|si", name, re.I)) for name in names) > len(names)
 
 
-def chord_label(chord: dict | None) -> str:
+_ITALIAN_NAMES = dict(zip("CDEFGAB", ("Do", "Re", "Mi", "Fa", "Sol", "La", "Si")))
+
+
+def chord_label(chord: dict | None, italian: bool = False) -> str:
     if not chord:
         return ""
     alter = {-1: "b", 1: "#"}.get(chord["alter"], "")
-    return chord["root"] + alter + chord["kind"] + (f"/{chord['bass']}" if chord["bass"] else "")
+    names = _ITALIAN_NAMES if italian else {}
+    bass = chord["bass"]
+    root = names.get(chord["root"], chord["root"])
+    return root + alter + chord["kind"] + (f"/{names.get(bass[0], bass[0])}{bass[1:]}" if bass else "")
 
 
 def _name_parts(score: Score, layout: list[dict], offsets: list[int]) -> None:
@@ -987,8 +1181,9 @@ def _name_parts(score: Score, layout: list[dict], offsets: list[int]) -> None:
     number = 1
     for index in loose:
         part = score.parts[index]
-        if index == score.lyrics_part:
-            part.name, part.program = "Voce", 53
+        if index in score.lyrics_parts:
+            voice = score.lyrics_parts.index(index) + 1
+            part.name, part.program = "Voce" if len(score.lyrics_parts) == 1 else f"Voce {voice}", 53
         elif has_diagrams and part.clefs[0].startswith("G2") and _polyphonic(part):
             part.name, part.program = "Chitarra", 25
             if part.clefs[0] == "G2":

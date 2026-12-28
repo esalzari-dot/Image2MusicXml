@@ -85,10 +85,16 @@ L'interfaccia è la stessa del programma: `image2musicxml/static/index.html`.
 
 Pagina intera, a fuoco, luce uniforme, telefono parallelo al foglio. Una pagina un po' curva va bene.
 
+## Ritorni e testo dei PDF
+
+Segno, coda, D.S., D.C. e Fine vengono riconosciuti e seguiti nel MIDI, in MuseScore e nel MusicXML;
+si correggono nel riquadro «Segno e coda». Se il PDF esce da un programma di notazione, testo e nomi
+degli accordi si leggono direttamente dal file; per foto e scansioni si usa l'OCR.
+
 ## Limiti
 
 - Solo spartiti stampati: non legge manoscritti né tablature già esistenti.
-- I PDF vengono letti come immagini.
+- Le note dei PDF vengono lette come immagini, anche se il testo si prende dal file.
 - Dinamiche, articolazioni e legature di frase non vengono riportate.
 - Diagrammi di accordi a sei corde; un eventuale numero di tasto accanto al riquadro ("5fr") non viene letto.
 - La diteggiatura della tablatura è una proposta: segue i diagrammi quando ci sono.
@@ -101,6 +107,7 @@ Pagina intera, a fuoco, luce uniforme, telefono parallelo al foglio. Una pagina 
 | `reader.py` | note con [homr](https://github.com/liebharc/homr), testo con RapidOCR |
 | `diagrams.py` | trova e legge i diagrammi degli accordi |
 | `score.py` | ricostruisce parti, battute, voci, legature, testo e accordi |
+| `signs.py` | trova i simboli di segno e coda |
 | `tab.py` | sceglie corde e tasti |
 | `faster.py` | versioni più rapide di funzioni di homr |
 | `mscz.py`, `midi.py`, `musicxml.py` | scrivono i file |
