@@ -217,8 +217,22 @@ def write_musicxml(score: Score, path: Path) -> None:
                 _add(metronome, "beat-unit", "quarter")
                 _add(metronome, "per-minute", f"{score.tempo:g}")
                 _add(direction, "sound", tempo=f"{score.tempo:g}")
+            nav = score.navigation if i == 1 else {}
+            for key in ("segno", "coda"):
+                if nav.get(key) == number:
+                    direction = _add(measure, "direction", placement="above")
+                    _add(_add(direction, "direction-type"), key)
+                    _add(direction, "sound", **{key: key})
             chords = [c for c in score.chords if c.measure == number] if i == 1 else []
             _measure_events(measure, part, part.measures[number], info, chords)
+            back = "D.S." if "segno" in nav else "D.C."
+            until = " al Coda" if "coda" in nav else " al Fine" if "fine" in nav else ""
+            jump = {"dalsegno": "segno"} if "segno" in nav else {"dacapo": "yes"}
+            for key, words, sound in (("to_coda", "To Coda", {"tocoda": "coda"}), ("fine", "Fine", {"fine": "yes"}), ("jump", back + until, jump)):
+                if nav.get(key) == number:
+                    direction = _add(measure, "direction", placement="above")
+                    _add(_add(direction, "direction-type"), "words", words)
+                    _add(direction, "sound", **sound)
             if info.repeat_end or volta_end:
                 bar = _add(measure, "barline", location="right")
                 if info.repeat_end:

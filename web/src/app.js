@@ -112,17 +112,39 @@
     return blob;
   }
 
+  // Le parole scritte come testo nel PDF, nello stesso formato di _pdf_words in reader.py
+  async function wordsOf(pdf, page, viewport) {
+    const words = [];
+    for (const item of (await page.getTextContent({ disableNormalization: true })).items) {
+      if (!item.str?.trim()) continue;
+      const [a, b, , , x, y] = pdf.Util.transform(viewport.transform, item.transform);
+      if (Math.abs(b) > 0.05 * Math.abs(a)) continue; // testo inclinato
+      const size = Math.hypot(item.transform[2], item.transform[3]) * viewport.scale;
+      const font = page.commonObjs.has(item.fontName) ? page.commonObjs.get(item.fontName).name ?? "" : "";
+      const step = item.width * viewport.scale / item.str.length;
+      for (const { 0: text, index } of item.str.matchAll(/\S+/g)) {
+        words.push([text, x + step * index, y - 0.8 * size, x + step * (index + text.length), y + 0.2 * size, font]);
+      }
+    }
+    return words;
+  }
+
   async function pagesOf(file) {
     if (file.type === "application/pdf" || /\.pdf$/i.test(file.name)) {
       const pdf = await import("./lib/pdfjs/pdf.min.mjs");
       const base = new URL("./lib/pdfjs/", location).href;
       pdf.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.mjs";
-      const task = pdf.getDocument({ data: await file.arrayBuffer(), wasmUrl: base + "wasm/", standardFontDataUrl: base + "standard_fonts/" });
+      const task = pdf.getDocument({ data: await file.arrayBuffer(), fontExtraProperties: true, wasmUrl: base + "wasm/", standardFontDataUrl: base + "standard_fonts/" });
       const sheets = [], document = await task.promise;
       for (let i = 1; i <= document.numPages; i++) {
         const page = await document.getPage(i), size = page.getViewport({ scale: PDF_DPI / 72 });
-        sheets.push(await toPng(size.width, size.height, (canvasContext, scale) =>
-          page.render({ canvasContext, viewport: page.getViewport({ scale: scale * PDF_DPI / 72 }) }).promise));
+        let words;
+        const sheet = await toPng(size.width, size.height, async (canvasContext, scale) => {
+          const viewport = page.getViewport({ scale: scale * PDF_DPI / 72 });
+          await page.render({ canvasContext, viewport }).promise;
+          words = await wordsOf(pdf, page, viewport).catch(error => { console.debug("Testo del PDF non leggibile:", error); return []; });
+        });
+        sheets.push(Object.assign(sheet, { words }));
       }
       await task.destroy();
       return sheets;
@@ -154,7 +176,7 @@
     const bytes = await Promise.all(sheets.map(async s => new Uint8Array(await s.arrayBuffer())));
     showProgress({ done: 0, total: sheets.length, staves: 0 });
     begun = performance.now();
-    const problem = await reader.ask({ command: "read", pages: bytes }, bytes.map(b => b.buffer));
+    const problem = await reader.ask({ command: "read", pages: bytes, words: sheets.map(s => s.words ? JSON.stringify(s.words) : null) }, bytes.map(b => b.buffer));
     if (problem) throw new Error(problem);
     begun = Math.round((performance.now() - begun) / 1000);
     state = { status: "pronto" };

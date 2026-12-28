@@ -103,6 +103,42 @@ def _fit_grid(ink: np.ndarray, x: int, y: int, w: int, h: int):
     return np.float32(src), sy[3] - 1, (sx[0] + sy[0]) / 2
 
 
+def _mark_shapes() -> list[tuple[str, np.ndarray]]:
+    """Cerchietti e X di varie misure, da confrontare con quello che c'è sopra una corda."""
+    size, c = 2 * MARK + 1, MARK
+    shapes = []
+    for thickness in (3, 6):
+        for r in (10, 12, 14):
+            ring = np.zeros((size, size), np.float32)
+            cv2.circle(ring, (c, c), r, 1, thickness, cv2.LINE_AA)
+            shapes.append(("o", ring))
+        for r in (8, 10, 13):
+            cross = np.zeros((size, size), np.float32)
+            cv2.line(cross, (c - r, c - r), (c + r, c + r), 1, thickness, cv2.LINE_AA)
+            cv2.line(cross, (c - r, c + r), (c + r, c - r), 1, thickness, cv2.LINE_AA)
+            shapes.append(("x", cross))
+    return [(name, cv2.GaussianBlur(shape, (5, 5), 0)) for name, shape in shapes]
+
+
+MARK = 16  # raggio della zona guardata attorno a un segno
+_SHAPES = _mark_shapes()
+_ROUND = (np.hypot(*np.mgrid[-MARK : MARK + 1, -MARK : MARK + 1]) <= MARK).astype(np.float32)
+
+
+def _mark_above(above: np.ndarray, cx: int) -> str | None:
+    """'o', 'x' o niente sopra la corda che sta in cx."""
+    bottom = np.pad(above, ((0, MARK + 10), (0, 0)))  # il segno può toccare il capotasto
+    area = bottom[TOP - 36 - MARK : TOP - 16 + MARK, cx - 6 - MARK : cx + 7 + MARK].astype(np.float32)
+    best, name = 0.5, None
+    for kind, shape in _SHAPES:
+        like = cv2.matchTemplate(area, shape, cv2.TM_CCOEFF_NORMED, mask=_ROUND)
+        ink = cv2.matchTemplate(area, _ROUND, cv2.TM_CCORR) / _ROUND.sum()
+        like = np.where(np.isfinite(like) & (ink > 0.08), like, 0)
+        if float(like.max()) > best:
+            best, name = float(like.max()), kind
+    return name
+
+
 def _read_marks(ink: np.ndarray, corners: np.ndarray, frets: int) -> dict:
     """Legge pallini, cerchietti, X e barré dal riquadro raddrizzato."""
     width, height = SIDE * 2 + CELL * (STRINGS - 1), TOP + CELL * frets + 20
@@ -113,44 +149,27 @@ def _read_marks(ink: np.ndarray, corners: np.ndarray, frets: int) -> dict:
     def disc(cx: float, cy: float, r: float) -> float:
         return float(flat[(xx - cx) ** 2 + (yy - cy) ** 2 <= r * r].mean())
 
-    def circle(cx: float, cy: float) -> bool:
-        """Un anello scuro tutt'intorno a un centro chiaro."""
-        if disc(cx, cy, 4) > 0.35:
-            return False
-        for r in (9, 11, 13, 15):
-            angles = np.arange(16) * np.pi / 8
-            px = np.clip(np.round(cx + r * np.cos(angles)).astype(int), 0, width - 1)
-            py = np.clip(np.round(cy + r * np.sin(angles)).astype(int), 0, height - 1)
-            around = np.max([flat[np.clip(py + d, 0, height - 1), px] for d in (-1, 0, 1)], axis=0)
-            if (around > 0.3).mean() > 0.85:
-                return True
-        return False
-
     dots = []
     for s in range(STRINGS):
         for f in range(frets):
             cx = SIDE + s * CELL
-            # Si guarda ai due lati della corda: la riga della corda da sola non è un pallino
+            cy = TOP + (f + 0.5) * CELL
+            # Si guarda ai due lati della corda: la riga della corda da sola non è un pallino.
+            # Il disco intero esclude l'arco di un barré, che è sottile.
             value = max(
-                min(disc(cx - 8, TOP + (f + 0.5) * CELL + d, 3), disc(cx + 8, TOP + (f + 0.5) * CELL + d, 3))
-                for d in (-6, 0, 6)
+                min(disc(cx - 8, cy + d, 3), disc(cx + 8, cy + d, 3), disc(cx, cy + d, 10) - 0.22) for d in (-6, 0, 6)
             )
             if value > 0.5:
                 dots.append([s, f + 1])
 
     opened, muted = [], []
+    above = flat[: TOP - 10].copy()  # senza il capotasto
     for s in range(STRINGS):
-        cx = SIDE + s * CELL
-        spots = [(cx + dx, TOP - d) for d in range(18, 34, 2) for dx in (-4, 0, 4)]
-        if any(circle(*spot) for spot in spots):
-            opened.append(s)
-        elif any(
-            disc(x, y, 4) > 0.6
-            and min(disc(x + i, y + j, 3) for i in (-7, 7) for j in (-7, 7)) > 0.35
-            and max(disc(x + i, y + j, 2) for i, j in ((-10, 0), (10, 0), (0, -10))) < 0.35
-            for x, y in spots
-        ):
-            muted.append(s)
+        if any(string == s for string, _ in dots):
+            continue  # una corda premuta non è né vuota né muta
+        mark = _mark_above(above, SIDE + s * CELL)
+        if mark:
+            (opened if mark == "o" else muted).append(s)
 
     # L'arco del barré attraversa gli spazi fra una corda e l'altra, dove non ci sono altri segni
     gaps = []
@@ -159,15 +178,39 @@ def _read_marks(ink: np.ndarray, corners: np.ndarray, frets: int) -> dict:
         column = flat[TOP - 45 : TOP - 9, cx - 5 : cx + 6].mean(1)
         gaps.append(float(column.max()) > 0.35)
     barre = None
-    if sum(gaps) >= 3 and dots:
-        by_fret: dict[int, list[int]] = {}
-        for s, f in dots:
-            by_fret.setdefault(f, []).append(s)
-        first = min(by_fret)
-        if len(by_fret[first]) >= 2:
-            barre = [min(by_fret[first]), max(by_fret[first]), first]
-            opened, muted = [], [s for s in muted if s < barre[0]]
+    if dots:
+        first = min(f for _, f in dots)
+        strings = [s for s, f in dots if f == first]
+        low, high = min(strings), max(strings)
+        # Un cerchietto o una X in mezzo escludono il barré: è inchiostro di quei segni, non di un arco
+        if high - low >= 3 and all(gaps[low:high]) and not any(low < s < high for s in opened + muted):
+            barre = [low, high, first]
+            opened, muted = [], [s for s in muted if s < low]
+    if barre is None:
+        barre = _inner_barre(flat, dots)
+        if barre:
+            muted = [s for s in muted if not barre[0] <= s <= barre[1]]
+            # Sotto il barré non si preme niente più in basso: lì c'è solo l'arco
+            dots = [[s, f] for s, f in dots if f >= barre[2] or not barre[0] <= s <= barre[1]]
     return {"frets": frets, "first_fret": 1, "dots": dots, "open": opened, "muted": muted, "barre": barre}
+
+
+def _inner_barre(flat: np.ndarray, dots: list[list[int]]) -> list[int] | None:
+    """Barré segnato con un arco dentro la griglia, appena sopra i pallini che unisce."""
+    for fret in sorted({f for _, f in dots}):
+        strings = [s for s, f in dots if f == fret]
+        first, last = min(strings), max(strings)
+        if fret < 2 or last - first < 3:
+            continue
+        arched = 0
+        for s in range(first, last):
+            cx = int(SIDE + (s + 0.5) * CELL)
+            rows = flat[TOP + (fret - 2) * CELL : TOP + (fret - 1) * CELL + 20, cx - 6 : cx + 7].min(1)
+            rows = np.delete(rows, np.r_[0:8, 33:48])  # senza le righe dei tasti
+            arched += float(rows.max()) > 0.25
+        if arched >= last - first - 1:
+            return [first, last, fret]
+    return None
 
 
 def find_diagrams(gray: np.ndarray, unit: float) -> list[dict]:

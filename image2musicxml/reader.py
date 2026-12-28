@@ -6,6 +6,7 @@ originale: si può salvare in JSON e ricostruire lo spartito senza rileggere la 
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 from pathlib import Path
@@ -15,7 +16,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from .diagrams import find_diagrams, pitch_classes
+from .diagrams import _ink, find_diagrams, pitch_classes
+from .signs import find_signs
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 PDF_DPI = 250
@@ -32,13 +34,15 @@ def prepare_pages(files: list[Path], folder: Path) -> list[Path]:
     pages: list[Path] = []
     for file in files:
         suffix = file.suffix.lower()
-        images = []
+        images, texts = [], []
         try:
             if suffix == ".pdf":
                 import pypdfium2
 
                 document = pypdfium2.PdfDocument(str(file))
-                images = [page.render(scale=PDF_DPI / 72).to_pil() for page in document]
+                for page in document:
+                    images.append(page.render(scale=PDF_DPI / 72).to_pil())
+                    texts.append(_pdf_words(page, PDF_DPI / 72))
             elif suffix in IMAGE_SUFFIXES:
                 # La foto del telefono contiene spesso la rotazione solo nei metadati
                 images = [ImageOps.exif_transpose(Image.open(file))]
@@ -46,11 +50,92 @@ def prepare_pages(files: list[Path], folder: Path) -> list[Path]:
             raise UnreadableInput(f"Non riesco ad aprire {file.name}: {error}") from error
         if not images:
             raise UnreadableInput(f"{file.name}: formato non supportato (usa JPG, PNG o PDF)")
-        for image in images:
+        for number, image in enumerate(images):
             target = folder / f"pagina-{len(pages) + 1}.png"
             image.convert("RGB").save(target)
+            if texts:
+                target.with_suffix(".testo.json").write_text(json.dumps(texts[number]), "utf-8")
             pages.append(target)
     return pages
+
+
+def _pdf_words(page, scale: float) -> list[list]:
+    """Le parole scritte come testo nel PDF: [testo, x0, y0, x1, y1, font], in punti dell'immagine."""
+    import ctypes
+
+    from pypdfium2 import raw
+
+    text, height = page.get_textpage(), page.get_height()
+    words: list[list] = []
+    name = ctypes.create_string_buffer(200)
+    for i in range(text.count_chars()):
+        char = chr(raw.FPDFText_GetUnicode(text, i))
+        x0, y0, x1, y1 = text.get_charbox(i, loose=True)
+        if char.isspace() or char == "\0" or raw.FPDFText_IsGenerated(text, i) == 1:
+            words.append([])
+            continue
+        raw.FPDFText_GetFontInfo(text, i, name, 200, None)
+        box = [x0 * scale, (height - y1) * scale, x1 * scale, (height - y0) * scale]
+        font = name.value.decode("utf-8", "replace")
+        last = words[-1] if words else []
+        size = box[3] - box[1]
+        if last and last[5] == font and abs(last[2] - box[1]) < 0.3 * size and -0.5 * size < box[0] - last[3] < 0.2 * size:
+            words[-1] = [last[0] + char, min(last[1], box[0]), last[2], max(last[3], box[2]), last[4], font]
+        else:
+            words.append([char, *box, font])
+    return [w for w in words if w]
+
+
+# Font che contengono simboli musicali e non lettere; le varianti "Text" e "Chords" invece sono testo
+_MUSIC_FONT = re.compile(
+    r"^(?!.*(text|chord)).*(opus|maestro|petrucci|sonata|emmentaler|feta|bravura|leland|gonville|gootville|leipzig|petaluma|"
+    r"november|engraver|mscore|inkpen|reprise|helsinki|norfolk|broadway|finale|sebastian|musejazz|jazz)",
+    re.I,
+)
+# Come il font degli accordi di Sibelius scrive minore, sus, bemolle e diesis
+_OPUS_CHORDS = str.maketrans({"\u2039": "m", "\u201c": "sus", "\xa8": "b", "\xa9": "#"})
+
+
+def _trusted_text(path: Path) -> list[dict] | None:
+    """Le parole del PDF, se viene da un programma di notazione; None = serve l'OCR.
+
+    Una scansione può avere un testo nascosto pieno di errori: la presenza di un font musicale la esclude.
+    """
+    source = path.with_suffix(".testo.json")
+    if not source.exists():
+        return None
+    found = json.loads(source.read_text("utf-8"))
+    if not any(_MUSIC_FONT.search(w[5]) for w in found):
+        return None
+    words = []
+    for number, (text, x0, y0, x1, y1, font) in enumerate(w for w in found if not _MUSIC_FONT.search(w[5])):
+        if re.search("opus.*chord", font, re.I):
+            text = text.translate(_OPUS_CHORDS)
+        words.append(
+            {"text": text, "score": 1.0, "row": number, "x0": round(x0, 1), "x1": round(x1, 1), "y": round((y0 + y1) / 2, 1), "h": round(y1 - y0, 1)}
+        )
+    readable = "".join(w["text"] for w in words)
+    letters = len(LATIN.findall(readable))
+    # Con i font senza tabella dei caratteri il testo esce come simboli a caso
+    return words if letters >= 8 and letters > 0.5 * len(readable) else None
+
+
+LATIN = re.compile(r"[A-Za-z\u00c0-\u024f]")
+
+
+def phrases(words: list[dict]) -> list[list[dict]]:
+    """Unisce le parole vicine sulla stessa riga: 'Mi' + '(sus4)', 'D.' + 'S.', 'To' + 'Coda'."""
+    result: list[list[dict]] = []
+    for word in sorted(words, key=lambda w: w["x0"]):
+        for group in reversed(result):
+            last = group[-1]
+            size = max(last["h"], word["h"])
+            if abs(last["y"] - word["y"]) < 0.5 * size and -0.3 * size < word["x0"] - last["x1"] < 0.6 * size:
+                group.append(word)
+                break
+        else:
+            result.append([word])
+    return result
 
 
 def _get_ocr():
@@ -164,6 +249,7 @@ def _staff_contrast(gray: np.ndarray, staff: dict) -> float:
 
 # --- testo --------------------------------------------------------------------------------
 
+SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _ITALIAN = {"DO": "C", "RE": "D", "MI": "E", "FA": "F", "SOL": "G", "LA": "A", "SI": "B"}
 _CHORD = re.compile(
     r"^(?P<root>[A-G])(?P<alter>[b#♭♯]?)"
@@ -172,15 +258,20 @@ _CHORD = re.compile(
 )
 
 
+_RAISED = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉⁺⁻⁽⁾", "01234567890123456789+-()")
+
+
 def parse_chord(text: str) -> dict | None:
     """'Bb' -> {'root': 'B', 'alter': -1, 'kind': '', 'bass': ''}; None se non è un accordo."""
     text = re.sub(r"^\[?\d{1,2}[.,]?\s*(?=[A-G])", "", text)  # "1.C": l'accordo è sotto un finale numerato
-    text = re.sub(r"[\s。.·'`’_]", "", text).replace("♭", "b").replace("♯", "#")
+    text = re.sub(r"[\s。.·'`’_]", "", text).replace("♭", "b").replace("♯", "#").translate(_RAISED)
+    text = re.sub(r"\(([^()]*)\)?", r"\1", text)  # "Mi(sus4)" è Misus4; l'ultima parentesi può mancare
     italian = re.match(r"^(DO|RE|MI|FA|SOL|LA|SI)(?![a-z])", text) or re.match(
-        r"^(Do|Re|Mi|Fa|Sol|La|Si)(?=$|[b#m\-0-9/])", text
+        r"^(Do|Re|Mi|Fa|Sol|La|Si)(?=$|[b#m\-+0-9/]|sus|dim|aug|add|maj|min)", text
     )
     if italian:
         text = _ITALIAN[italian[1].upper()] + text[italian.end() :]
+    text = re.sub(r"/(DO|RE|MI|FA|SOL|LA|SI)(?=[b#]?$)", lambda m: "/" + _ITALIAN[m[1].upper()], text, flags=re.I)
     match = _CHORD.match(text)
     if not match:
         return None
@@ -212,10 +303,18 @@ def _ocr_words(image: np.ndarray, x0: float = 0, y0: float = 0, scale: float = 1
     return words
 
 
-def _chord_name(image: np.ndarray, diagram: dict, unit: float) -> tuple[dict | None, str]:
+def _chord_name(image: np.ndarray, diagram: dict, unit: float, words: list[dict]) -> tuple[dict | None, str]:
     x0, y0, x1, _ = diagram["box"]
     margin = (x1 - x0) * 0.45
     candidates = []
+    for group in phrases([w for w in words if y0 - 6 * unit < w["y"] < y0]):
+        text, middle = "".join(w["text"] for w in group), (group[0]["x0"] + group[-1]["x1"]) / 2
+        chord = parse_chord(text)
+        if chord and abs(middle - (x0 + x1) / 2) < 0.8 * (x1 - x0):
+            candidates.append((matches_diagram(chord, diagram), min(w["score"] for w in group), text, chord))
+    if any(good for good, *_ in candidates) or (candidates and candidates[0][1] == 1.0):
+        best = max(candidates, key=lambda c: (c[0], c[1]))
+        return best[3], best[2]
     # Il nome sta sopra il riquadro, più in alto se in mezzo ci sono cerchietti o un arco
     for top, bottom in ((3.2, 0.7), (3.6, 1.1), (2.9, 0.4), (4.2, 1.2)):
         a, b = int(max(0, y0 - top * unit)), int(y0 - bottom * unit)
@@ -235,7 +334,7 @@ def _chord_name(image: np.ndarray, diagram: dict, unit: float) -> tuple[dict | N
 
 
 def chord_tones(chord: dict) -> set[int]:
-    root = ({"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[chord["root"]] + chord["alter"]) % 12
+    root = (SEMITONES[chord["root"]] + chord["alter"]) % 12
     kind = chord["kind"]
     minor = bool(re.match(r"^(m(?!aj)|min|-)", kind))
     third = 5 if "sus4" in kind or kind == "sus" else 2 if "sus2" in kind else 3 if minor or re.match("dim|°|º|ø", kind) else 4
@@ -243,35 +342,52 @@ def chord_tones(chord: dict) -> set[int]:
 
 
 def matches_diagram(chord: dict, diagram: dict) -> bool:
-    return chord_tones(chord) <= pitch_classes(diagram)
+    tones, sounding = chord_tones(chord), pitch_classes(diagram)
+    if chord["bass"]:  # con il basso scritto a parte la fondamentale spesso si omette
+        root = (SEMITONES[chord["root"]] + chord["alter"]) % 12
+        bass = (SEMITONES[chord["bass"][0]] + {"b": -1, "#": 1}.get(chord["bass"][1:], 0)) % 12
+        return bass in sounding and tones - {root} <= sounding
+    return tones <= sounding
 
 
-def _read_text(image: np.ndarray, gray: np.ndarray, systems: list[dict]) -> tuple[list[dict], list[dict], float | None]:
+def _read_text(
+    image: np.ndarray, gray: np.ndarray, systems: list[dict], written: list[dict] | None
+) -> tuple[list[dict], list[dict], float | None]:
     unit = float(np.median([s["unit"] for row in systems for s in row["staves"]]))
-    words = _page_words(image, systems)
+    words = _page_words(image, systems) if written is None else written
 
     chords = []
     for diagram in find_diagrams(gray, unit):
-        chord, text = _chord_name(image, diagram, unit)
+        chord, text = _chord_name(image, diagram, unit, words)
         x0, y0, x1, _ = diagram["box"]
         chords.append({"chord": chord, "text": text, "x": (x0 + x1) / 2, "y": y0, "diagram": diagram})
 
+    names: list[tuple[dict, list[dict]]] = []
     # Nomi di accordi senza diagramma: parole isolate sopra un sistema
     tops = [row["staves"][0] for row in systems]
-    for word in words:
+    for group in phrases(words):
+        joined = "".join(w["text"] for w in group)
+        if re.match(r"D\.?[SC]\.?(al.*)?$", joined):
+            continue  # Dal Segno e Da Capo, non un Re
+        if len(group) > 1 and parse_chord(joined):
+            pieces = [{**group[0], "text": joined, "x1": group[-1]["x1"], "score": min(w["score"] for w in group)}]
+        else:
+            pieces = group
+        names += [(piece, group) for piece in pieces]
+    for word, group in names:
         chord = parse_chord(word["text"])
         x = (word["x0"] + word["x1"]) / 2
         above = [(line_y(t, x, 0) - word["y"]) / t["unit"] for t in tops]
         if not chord or word["score"] < 0.7 or not any(1 < a < 11 for a in above):
             continue
-        same_row = [w for w in words if abs(w["y"] - word["y"]) < unit and w is not word]
+        same_row = [w for w in words if abs(w["y"] - word["y"]) < unit and not any(w is g for g in group)]
         in_lyrics = any(re.search(r"[a-zàèéìòù]{3}", w["text"]) and not parse_chord(w["text"]) for w in same_row)
         near = any(abs(c["x"] - x) < 3 * unit and abs(c["y"] - word["y"]) < 7 * unit for c in chords)
         if not near and not in_lyrics:
             chords.append({"chord": chord, "text": word["text"], "x": x, "y": word["y"], "diagram": None})
     first = systems[0]["staves"][0]
     tempo = _tempo(words, first)
-    if tempo is None:
+    if tempo is None and written is None:
         # Indicazione piccola: si riguarda più da vicino l'angolo sopra il primo pentagramma
         x0, y1 = int(first["grid"][0][0]), int(min(g[1][0] for g in first["grid"]) + unit)
         y0 = int(max(0, y1 - 11 * unit))
@@ -332,7 +448,12 @@ def read_page(path: Path) -> dict:
         for row in systems:
             for staff in row["staves"]:
                 staff["contrast"] = round(_staff_contrast(gray, staff), 3)
-        words, chords, tempo = _read_text(image, gray, systems)
+        words, chords, tempo = _read_text(image, gray, systems, _trusted_text(path))
+        tops = [row["staves"][0] for row in systems]
+        bands = [
+            (int(min(g[1][0] for g in t["grid"]) - 13 * t["unit"]), int(max(g[1][0] for g in t["grid"]) + t["unit"])) for t in tops
+        ]
+        signs = find_signs(_ink(gray), bands, float(np.median([t["unit"] for t in tops])))
     return {
         "width": image.shape[1],
         "height": image.shape[0],
@@ -340,6 +461,7 @@ def read_page(path: Path) -> dict:
         "words": words,
         "chords": chords,
         "tempo": tempo,
+        "signs": signs,
     }
 
 

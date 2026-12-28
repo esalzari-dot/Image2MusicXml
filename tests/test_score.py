@@ -13,7 +13,7 @@ from image2musicxml.convert import Choices, apply_choices, describe, write_all
 from image2musicxml.diagrams import find_diagrams, pitch_classes
 from image2musicxml.midi import playback_order
 from image2musicxml.reader import parse_chord
-from image2musicxml.score import MeasureInfo, build_score, hyphenate, lyric_notes, lyrics_to_text, text_to_lyrics
+from image2musicxml.score import MeasureInfo, build_score, chord_label, hyphenate, lyric_notes, lyrics_to_text, text_to_lyrics
 
 BAR = ["barline", ".", ".", ".", ".", ".", None, None]
 JOIN = ["chord", ".", ".", ".", ".", ".", None, None]
@@ -256,3 +256,67 @@ def test_faster_functions_match_homr():
     assert original is not find_simplex
     asked = np.concatenate([random.uniform(-20, 520, (300, 2)).astype(np.float32), points])
     assert find_simplex(triangles, asked).tolist() == original(triangles, asked).tolist()
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [("Mi(sus4)", "Esus4"), ("Mi(sus4", "Esus4"), ("Re(sus2)/Do", "Dsus2/C"), ("Solm/Sib", "Gm/Bb"), ("Mi(sus2)/Sol♯", "Esus2/G#"), ("Lam⁶", "Am6"), ("Sol/Si", "G/B"), ("Dio", None), ("Si-gno", None), ("Fari", None)],
+)
+def test_italian_chords(text, expected):
+    chord = parse_chord(text)
+    assert (chord and chord_label(chord)) == expected
+
+
+def measures(count):
+    return [MeasureInfo() for _ in range(count)]
+
+
+def test_segno_and_coda_order():
+    nav = {"segno": 1, "to_coda": 2, "jump": 4, "coda": 5}
+    assert playback_order(measures(7), nav) == [0, 1, 2, 3, 4, 1, 2, 5, 6]
+    assert playback_order(measures(4), {"jump": 3, "fine": 1}) == [0, 1, 2, 3, 0, 1]
+    assert playback_order(measures(3), {"segno": 1, "jump": 2}) == [0, 1, 2, 1, 2]
+
+
+def test_repeats_are_not_taken_again_after_dal_segno():
+    info = measures(4)
+    info[0].repeat_start = True
+    info[1].volta, info[1].repeat_end, info[2].volta = 1, True, 2
+    assert playback_order(info, {"jump": 3}) == [0, 1, 0, 2, 3, 0, 2, 3]
+
+
+def word(text, x0, y, h=20):
+    return {"text": text, "score": 1, "row": 0, "x0": x0, "x1": x0 + 10 * len(text), "y": y, "h": h}
+
+
+def test_navigation_is_read_from_the_page():
+    tokens = HEAD + [t for i in range(4) for t in (n("1", "C4", x=150 + 200 * i), BAR)]
+    sheet = page([staff(tokens)], words=[word("To", 330, 60), word("Coda", 354, 60), word("D.", 660, 50), word("S.", 684, 50), word("al", 640, 75), word("coda", 664, 75)])
+    probe = build_score([sheet])
+    lefts = [i.box[1] for i in probe.info]
+    assert probe.navigation == {}  # c'è un D.S. ma nessun segno: si segnala, non si inventa
+    assert any("segno" in w["text"] for w in probe.warnings)
+    sheet["signs"] = [{"kind": "segno", "x": lefts[0] + 5, "y": 60}]
+    score = build_score([sheet])
+    assert score.navigation["segno"] == 0
+    assert score.navigation["to_coda"] < score.navigation["jump"] < score.navigation["coda"]
+    assert score.lyrics_parts == []
+
+
+def test_ocr_noise_is_not_lyrics():
+    tokens = HEAD + [n("4", "C4", x=x) for x in (200, 400, 600, 800)] + [BAR]
+    noise = [word("量", x, 180) for x in range(150, 850, 20)]
+    assert build_score([page([staff(tokens)], words=noise)]).lyrics_parts == []
+
+
+def test_quarter_of_an_incomplete_triplet():
+    tokens = HEAD + [n("2.", "C4", x=200), n("4", "C4", x=600), n("12", "E4", x=800), BAR]
+    score = build_score([page([staff(tokens)])])
+    assert [e.dur for e in score.parts[0].measures[0]] == [F(3), F(2, 3), F(1, 3)] and not score.warnings
+
+
+def test_italian_names_stay_italian():
+    chords = [{"chord": parse_chord(t), "text": t, "x": x, "y": 40, "diagram": None} for t, x in (("Lam7", 200), ("Re(sus2)/Do", 600))]
+    score = build_score([page([staff(HEAD + [n("2", "C4", x=200), n("2", "C4", x=600), BAR])], chords=chords)])
+    names = [c["name"] for c in describe(score)["chords"]]
+    assert names == ["Lam7", "Resus2/Do"] and [chord_label(parse_chord(x)) for x in names] == ["Am7", "Dsus2/C"]
