@@ -395,6 +395,9 @@ def _read_text(
         if corner.size:
             corner = cv2.resize(corner, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
             tempo = _tempo(_ocr_words(corner, x0, y0, 2), first)
+    if written is None:
+        # Per ultimo: le sillabe ritrovate non devono poter diventare accordi
+        words = _complete_lyrics(image, gray, systems, words)
     return words, chords, tempo
 
 
@@ -424,6 +427,133 @@ def _page_words(image: np.ndarray, systems: list[dict]) -> list[dict]:
                 word["row"] += 1000 * number
                 words.append(word)
     return words
+
+
+# L'OCR legge quasi sempre come zero una «O» da sola, perché non ha lettere vicine con cui confrontarla
+_LONE_O = re.compile(r"^[0Oo○〇。](?=[h,.!?]*$)")
+
+
+def _marks(ink: np.ndarray, staff: dict, row: float) -> list[list[float]]:
+    """I segni scritti su una riga di testo, [x0, y0, x1, y1]; row è la distanza dal pentagramma in spazi."""
+    unit, grid = staff["unit"], staff["grid"]
+    left, right = int(max(0, grid[0][0])), int(min(ink.shape[1], grid[-1][0] + 2 * unit))
+    middle = [line_y(staff, x, -1) + row * unit for x in (left, right)] + [g[1][-1] + row * unit for g in grid]
+    top, bottom = int(max(0, min(middle) - 2 * unit)), int(min(ink.shape[0], max(middle) + 2 * unit))
+    if right <= left or bottom <= top:
+        return []
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink[top:bottom, left:right], connectivity=8)
+    marks = []
+    for x, y, w, h, _ in stats[1:]:
+        x0, y0 = float(left + x), float(top + y)
+        off = (y0 + h / 2 - line_y(staff, x0 + w / 2, -1)) / unit - row
+        if 0.6 * unit < h < 2.6 * unit and w < 6 * unit and abs(off) < 0.8:
+            marks.append([x0, y0, x0 + float(w), y0 + float(h)])
+    return sorted(marks)
+
+
+def _lyric_rows(staves: list[dict], words: list[dict]) -> list[tuple[dict, float, list[dict]]]:
+    """Le righe di testo cantato della pagina: pentagramma, distanza in spazi e parole."""
+    sure, unsure = [], []
+    for staff, following in zip(staves, staves[1:] + [None]):
+        near = []
+        for word in words:
+            x = (word["x0"] + word["x1"]) / 2
+            if not staff["grid"][0][0] <= x <= staff["grid"][-1][0] + 2 * staff["unit"]:
+                continue
+            below = (word["y"] - line_y(staff, x, -1)) / staff["unit"]
+            limit = (line_y(following, x, 0) - line_y(staff, x, -1)) / staff["unit"] if following else 12
+            if 1.2 < below < min(limit - 1, 12):
+                near.append((below, word))
+        lines: list[list] = []
+        for item in sorted(near, key=lambda p: p[0]):
+            if not lines or item[0] - float(np.mean([p[0] for p in lines[-1]])) > 1.6:
+                lines.append([])
+            lines[-1].append(item)
+        for line in lines:
+            # Solo dove si riconosce già del testo: una riga di accordi o di diteggiature non lo è
+            sung = [b for b, w in line if len(LATIN.findall(w["text"])) >= 2 and not parse_chord(w["text"])]
+            row = (staff, float(np.median(sung or [b for b, _ in line])), [w for _, w in line])
+            if len(sung) >= 3:
+                sure.append(row)
+            elif sung or any(_LONE_O.match(w["text"]) for _, w in line):
+                unsure.append(row)
+    if not sure:  # pagina con poco testo: bastano due parole
+        sure = [r for r in unsure if sum(len(LATIN.findall(w["text"])) >= 2 and not parse_chord(w["text"]) for w in r[2]) >= 2]
+    # Con poche parole la riga vale solo se sta alla distanza delle altre della pagina
+    known = [r for _, r, _ in sure]
+    for staff, row, line in unsure:
+        if any(line is other for _, _, other in sure):
+            continue
+        usual = min(known, key=lambda r: abs(r - row), default=None)
+        if usual is not None and abs(usual - row) < 1:
+            sure.append((staff, usual, line))
+    return sure
+
+
+def _complete_lyrics(image: np.ndarray, gray: np.ndarray, systems: list[dict], words: list[dict]) -> list[dict]:
+    """Corregge gli zeri che sono «O» e rilegge da vicino le sillabe isolate che l'OCR ha saltato."""
+    staves = [s for row in systems for s in row["staves"]]
+    ink = (_ink(gray) > 0.35).astype(np.uint8)
+    rows = [(staff, row, line, _marks(ink, staff, row)) for staff, row, line in _lyric_rows(staves, words)]
+    heights = [(m[3] - m[1]) / staff["unit"] for staff, _, _, marks in rows for m in marks]
+    if not heights:
+        return words
+    small = float(np.percentile(heights, 30))  # altezza delle lettere come a, e, n
+
+    def letter(text: str, height: float) -> str:
+        return _LONE_O.sub("O" if height > 1.17 * small else "o", text)
+
+    usual = float(np.median([w["h"] / staff["unit"] for staff, _, line, _ in rows for w in line]))
+    fixed, added, replaced = {}, [], set()
+    for staff, row, line, marks in rows:
+        unit = staff["unit"]
+        doubtful = []
+        for word in line:
+            inside = [m for m in marks if word["x0"] - 0.3 * unit < (m[0] + m[2]) / 2 < word["x1"] + 0.3 * unit]
+            # Il segno deve stare sulla riga: una semibreve sotto il pentagramma somiglia a uno zero
+            off = abs((word["y"] - line_y(staff, word["x0"], -1)) / unit - row)
+            if inside and off < 1 and _LONE_O.match(word["text"]) and _is_ring(ink, inside[0]):
+                fixed[id(word)] = {**word, "text": letter(word["text"], (inside[0][3] - inside[0][1]) / unit)}
+            elif len(inside) == 1 and _is_ring(ink, inside[0]) and len(word["text"]) > 1 and word["h"] > 1.5 * usual * unit:
+                doubtful.append(word)  # più lettere in un segno solo: l'OCR ci ha unito la nota che sta sopra
+        groups: list[list[float]] = []
+        for m in marks:
+            if groups and m[0] - groups[-1][2] < 0.6 * unit:
+                last = groups[-1]
+                groups[-1] = [last[0], min(last[1], m[1]), max(last[2], m[2]), max(last[3], m[3])]
+            else:
+                groups.append(list(m))
+        for x0, y0, x1, y1 in groups:
+            over = [w for w in line if w["x0"] - 0.3 * unit < x1 and x0 < w["x1"] + 0.3 * unit]
+            taken = any(not any(w is d for d in doubtful) for w in over)
+            sung = any(x0 - 2.5 * unit < x < x1 + 2.5 * unit for x, _ in staff["heads"])
+            if taken or not sung or x1 - x0 > 8 * unit:
+                continue
+            pad = 0.4 * unit
+            crop = image[int(max(0, y0 - pad)) : int(y1 + pad) + 1, int(max(0, x0 - pad)) : int(x1 + pad) + 1]
+            out = _get_ocr()(crop, use_det=False, use_cls=False, use_rec=True, return_word_box=False)
+            text, score = (out.txts or [""])[0].strip(), float((out.scores or [0])[0])
+            # Su un anello da solo l'OCR è spesso incerto, ma la forma basta
+            if _is_ring(ink, [x0, y0, x1, y1]) and (_LONE_O.match(text) or score < 0.8 or not LATIN.match(text)):
+                text, score = letter("O", (y1 - y0) / unit), max(score, 0.5)
+            if score < 0.5 or not LATIN.match(text):
+                continue
+            replaced |= {id(w) for w in over}
+            added.append(
+                {"text": text, "score": round(score, 2), "row": line[0]["row"], "x0": round(x0, 1), "x1": round(x1, 1), "y": round((y0 + y1) / 2, 1), "h": round(y1 - y0, 1)}
+            )
+    return [fixed.get(id(w), w) for w in words if id(w) not in replaced] + added
+
+
+def _is_ring(ink: np.ndarray, mark: list[float]) -> bool:
+    """Un anello tondo e aperto come la O; la testa di una nota è schiacciata, la e e la a hanno un foro piccolo."""
+    x0, y0, x1, y1 = (int(v) for v in mark)
+    width, height = x1 - x0, y1 - y0
+    if not 0.65 * height < width < 1.25 * height:
+        return False
+    contours, tree = cv2.findContours(ink[y0:y1, x0:x1], cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    holes = [cv2.contourArea(c) for c, links in zip(contours, tree[0] if tree is not None else []) if links[3] >= 0]
+    return max(holes, default=0) > 0.24 * width * height
 
 
 def _tempo(words: list[dict], first_staff: dict) -> float | None:
