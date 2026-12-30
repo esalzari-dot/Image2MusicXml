@@ -216,6 +216,7 @@ function diagram(d){
   for(const [s,f] of d.dots)svg.push(`<circle cx="${X(s)}" cy="${top+h*(f-.5)}" r="3.6" fill="currentColor"/>`);
   for(const s of d.open)svg.push(`<circle cx="${X(s)}" cy="${top-7}" r="3" fill="none" stroke="currentColor"/>`);
   for(const s of d.muted)svg.push(`<path d="M${X(s)-3} ${top-10}l6 6m0 -6l-6 6" stroke="currentColor"/>`);
+  if(d.first_fret>1)svg.push(`<text x="62" y="${top+h-1}" font-size="8" fill="currentColor">${d.first_fret}</text>`);
   return `<svg viewBox="0 0 70 ${top+h*d.frets+6}" role="img" aria-label="Diagramma dell'accordo">${svg.join("")}</svg>`;
 }
 function build(){
