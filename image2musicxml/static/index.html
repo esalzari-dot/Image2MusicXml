@@ -220,7 +220,7 @@ function diagram(d){
   return `<svg viewBox="0 0 70 ${top+h*d.frets+6}" role="img" aria-label="Diagramma dell'accordo">${svg.join("")}</svg>`;
 }
 function build(){
-  $("title").value="";$("tempo").value=data.tempo;
+  $("title").value=data.title;$("tempo").value=data.tempo;
   $("photos").replaceChildren(...data.pages.map((p,i)=>el("div",{className:"sheet"},el("img",{src:backend.page(job,i+1),alt:`Pagina ${i+1} dell'originale`}))));
   $("parts").replaceChildren(...data.parts.map((p,i)=>{
     const name=el("input",{value:p.name});name.setAttribute("aria-label",`Nome del pentagramma ${i+1}`);

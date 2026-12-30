@@ -108,7 +108,7 @@ def create_app(folder: Path) -> Flask:
         path = job_folder(job) / "risultato" / f"spartito.{kind}"
         if kind not in DOWNLOADS or not path.exists():
             abort(404)
-        name = re.sub(r"[^\w\- ]", "", request.args.get("nome", "")).strip() or "spartito"
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f\s]+', " ", request.args.get("nome", "")).lstrip(". ")[:100].strip() or "spartito"
         return send_file(path, mimetype=DOWNLOADS[kind], as_attachment=True, download_name=f"{name}.{kind}")
 
     return app
