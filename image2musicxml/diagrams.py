@@ -10,6 +10,8 @@ Una corda senza alcun segno resta senza segno.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import cv2
 import numpy as np
 
@@ -19,8 +21,20 @@ TOP = 60  # spazio sopra il capotasto (cerchietti, X, arco del barré)
 SIDE = 40
 
 
+_last_ink: tuple[np.ndarray, np.ndarray] | None = None
+
+
 def _ink(gray: np.ndarray) -> np.ndarray:
-    """Inchiostro 0..1, indipendente dalla luce della foto."""
+    """Inchiostro 0..1, indipendente dalla luce della foto. Ricorda l'ultima pagina: serve più volte."""
+    global _last_ink
+    if _last_ink is None or _last_ink[0] is not gray:
+        ink = _find_ink(gray)
+        ink.flags.writeable = False  # è condiviso
+        _last_ink = (gray, ink)
+    return _last_ink[1]
+
+
+def _find_ink(gray: np.ndarray) -> np.ndarray:
     k = max(31, min(gray.shape[:2]) // 25) | 1
     background = cv2.GaussianBlur(cv2.dilate(gray, np.ones((9, 9), np.uint8)), (k, k), 0)
     ratio = gray.astype(np.float32) / np.maximum(background, 1)
@@ -139,15 +153,21 @@ def _mark_above(above: np.ndarray, cx: int) -> str | None:
     return name
 
 
+@lru_cache(maxsize=4096)
+def _disc(height: int, width: int, cx: float, cy: float, r: float) -> tuple[np.ndarray, np.ndarray]:
+    """I punti di un cerchio: gli stessi per tutti i diagrammi con lo stesso numero di tasti."""
+    yy, xx = np.mgrid[0:height, 0:width]
+    return np.nonzero((xx - cx) ** 2 + (yy - cy) ** 2 <= r * r)
+
+
 def _read_marks(ink: np.ndarray, corners: np.ndarray, frets: int) -> dict:
     """Legge pallini, cerchietti, X e barré dal riquadro raddrizzato."""
     width, height = SIDE * 2 + CELL * (STRINGS - 1), TOP + CELL * frets + 20
     dst = np.float32([[SIDE, TOP], [SIDE + CELL * (STRINGS - 1), TOP], [SIDE, TOP + CELL]])
     flat = cv2.warpAffine(ink, cv2.getAffineTransform(corners, dst), (width, height))
-    yy, xx = np.mgrid[0:height, 0:width]
 
     def disc(cx: float, cy: float, r: float) -> float:
-        return float(flat[(xx - cx) ** 2 + (yy - cy) ** 2 <= r * r].mean())
+        return float(flat[_disc(height, width, cx, cy, r)].mean())
 
     dots = []
     for s in range(STRINGS):

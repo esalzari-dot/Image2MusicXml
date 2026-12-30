@@ -23,19 +23,31 @@ function ask(message, transfer = []) {
   return { header: text(4, 4 + length), data: new Uint8Array(buffer, 4 + length, size - 4 - length) };
 }
 
-let staves = 0, page = { done: 0, total: 1 };
-const report = () => postMessage({ progress: { ...page, staves } });
+let staves = 0, booked = 0;
 self.askEngine = (request, payload) => {
   const parsed = JSON.parse(request);
   const parts = [...payload];
   const reply = ask({ ...parsed, payload: parts }, parts.map(p => p.buffer));
-  if (parsed.operation === "decode") { staves++; report(); }
   return reply;
 };
-self.reportPage = (done, total) => { page = { done, total }; staves = 0; report(); };
+// Prenota un lavoro senza aspettarlo; si ritira con collectEngine
+const kinds = new Map();
+self.bookEngine = (request, payload) => {
+  const parsed = JSON.parse(request), parts = [...payload];
+  engine.postMessage({ ...parsed, ticket: ++booked, payload: parts }, parts.map(p => p.buffer));
+  kinds.set(booked, parsed.operation);
+  return booked;
+};
+self.collectEngine = ticket => {
+  const reply = ask({ operation: "collect", ticket });
+  if (kinds.get(ticket) === "staff") postMessage({ progress: ++staves });
+  kinds.delete(ticket);
+  return reply;
+};
 
-async function start({ port, models }) {
+async function start({ port, models, frugal }) {
   engine = port;
+  self.frugal = frugal;
   self.modelNames = JSON.stringify(models);
   python = await loadPyodide({ indexURL: new URL("./lib/pyodide/", import.meta.url).href, stdout: console.debug, stderr: console.debug });
   await python.loadPackage(["numpy", "opencv-python", "pillow", "shapely", "pyclipper", "pyyaml", "six"], { messageCallback: () => {} });
@@ -48,15 +60,15 @@ async function start({ port, models }) {
 
 const commands = {
   start,
-  read({ pages, words }) {
-    pages.forEach((bytes, i) => {
-      python.FS.writeFile(`/lavoro/pagina-${i + 1}.png`, bytes);
-      const text = `/lavoro/pagina-${i + 1}.testo.json`; // può essere rimasto dalla lettura precedente
-      if (words[i]) python.FS.writeFile(text, words[i]);
-      else if (python.FS.analyzePath(text).exists) python.FS.unlink(text);
-    });
-    return python.runPython(`browser.read(${pages.length})`);
+  read({ number, page, words }) {
+    staves = 0;
+    python.FS.writeFile(`/lavoro/pagina-${number}.png`, page);
+    const text = `/lavoro/pagina-${number}.testo.json`; // può essere rimasto dalla lettura precedente
+    if (words) python.FS.writeFile(text, words);
+    else if (python.FS.analyzePath(text).exists) python.FS.unlink(text);
+    return python.runPython(`browser.read(${number})`);
   },
+  open({ pages }) { python.globals.set("pages", pages); python.runPython("browser.open_pages(pages)"); },
   overview: () => python.runPython("browser.overview()"),
   reading: () => python.runPython("browser.reading()"),
   generate: ({ body }) => { python.globals.set("body", body); return python.runPython("browser.generate(body)"); },

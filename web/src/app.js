@@ -1,12 +1,16 @@
-// Versione PWA: tutto il lavoro avviene nel dispositivo, dentro tre worker.
+// Versione PWA: tutto il lavoro avviene nel dispositivo, dentro alcuni worker.
 (() => {
   const LIBRARY = "libreria"; // stesso nome in sw.js
   const MAX_PIXELS = 12e6; // le foto da 48 megapixel non aiutano la lettura e riempiono la memoria
   const PDF_DPI = 250;
-  let state = { status: "preparazione" }, pages = [], engine, reader, preview, booted, assets, begun, used = false, graphics = [];
+  let state = { status: "preparazione" }, pages = [], engine, readers = [], preview, booted, reading = [], assets, begun, used = false, graphics = [];
 
   const phone = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const wish = new URLSearchParams(location.search).get("gpu"); // ?gpu=0 la esclude, ?gpu=1 la impone
+
+  // Ogni lettore è un Python a sé, da circa 300 MB: due o tre pagine alla volta solo dove c'è posto
+  const cores = navigator.hardwareConcurrency || 1, memory = navigator.deviceMemory ?? 8;
+  const mostReaders = phone || cores < 4 || memory < 8 ? 1 : cores < 8 ? 2 : 3;
 
   // Sui telefoni no: la memoria è già al limite
   const card = (async () => {
@@ -16,11 +20,11 @@
     return !!adapter && (wish === "1" || !emulated);
   })().catch(() => false);
 
-  function caller(worker) {
+  function caller(worker, onProgress) {
     const waiting = new Map();
     let next = 0, dead = false;
     worker.addEventListener("message", ({ data }) => {
-      if (data.progress) return showProgress(data.progress);
+      if (data.progress) return onProgress(data.progress);
       const { resolve, reject } = waiting.get(data.id);
       waiting.delete(data.id);
       data.error ? reject(new Error(data.error)) : resolve(data.result);
@@ -38,12 +42,16 @@
     }) };
   }
 
-  function showProgress({ done, total, staves }) {
-    const which = total > 1 ? `la pagina ${Math.min(done + 1, total)} di ${total}` : "la pagina";
+  // reading: per ogni pagina i pentagrammi letti finora, "finita" oppure niente se non è cominciata
+  function showProgress() {
+    const total = reading.length, active = reading.flatMap((staves, i) => typeof staves === "number" ? [i + 1] : []);
+    const which = total === 1 ? "la pagina" : active.length > 1 ? `le pagine ${active.slice(0, -1).join(", ")} e ${active.at(-1)} di ${total}` : `la pagina ${active[0] ?? total} di ${total}`;
+    const staves = active.reduce((sum, page) => sum + reading[page - 1], 0);
+    const done = reading.reduce((sum, staves) => sum + (staves === "finita" ? 1 : staves ? 0.95 * (1 - 0.88 ** staves) : 0), 0);
     state = {
       status: "lettura",
-      label: staves ? `Leggo ${which}: pentagramma ${staves}…` : `Cerco i pentagrammi: leggo ${which}…`,
-      progress: Math.min(0.99, (done + 0.95 * (1 - 0.88 ** staves)) / total),
+      label: !staves ? `Cerco i pentagrammi: leggo ${which}…` : active.length > 1 ? `Leggo ${which}…` : `Leggo ${which}: pentagramma ${staves}…`,
+      progress: Math.min(0.99, done / total),
     };
   }
 
@@ -77,24 +85,56 @@
   }
 
   async function boot() {
-    state = { status: "avvio", label: "Avvio il programma…" };
-    const channel = new MessageChannel();
     engine = new Worker("./motore.js", { type: "module" });
     engine.onmessage = ({ data }) => { graphics = data.graphics; console.debug("Scheda grafica:", JSON.stringify(data)); };
-    engine.postMessage({ models: assets.models, port: channel.port2, gpu: (await card) && assets.gpu, force: wish === "1" }, [channel.port2]);
-    const worker = new Worker("./lettore.js", { type: "module" });
-    reader = caller(worker);
-    // Se il motore cade, il lettore resterebbe ad aspettarlo per sempre
-    engine.addEventListener("error", () => { stop(); });
+    // Se il motore cade, i lettori resterebbero ad aspettarlo per sempre
+    engine.addEventListener("error", stop);
+    engine.postMessage({ models: assets.models, gpu: (await card) && assets.gpu, force: wish === "1", frugal: phone, memory });
+    await addReader();
+  }
+
+  function addReader() {
+    const channel = new MessageChannel();
+    engine.postMessage({ port: channel.port2 }, [channel.port2]);
+    const worker = new Worker("./lettore.js", { type: "module" }), reader = caller(worker, staves => { reading[reader.page] = staves; showProgress(); });
     reader.worker = worker;
-    await reader.ask({ command: "start", port: channel.port1, models: Object.keys(assets.models) }, [channel.port1]);
+    readers.push(reader);
+    return (reader.ready = reader.ask({ command: "start", port: channel.port1, models: Object.keys(assets.models), frugal: phone }, [channel.port1]));
   }
 
   function stop() {
-    reader?.broken();
-    reader?.worker.terminate();
+    for (const reader of readers) {
+      reader.broken();
+      reader.worker.terminate();
+    }
     engine?.terminate();
+    readers = [];
     booted = null;
+  }
+
+  // Ogni lettore prende la prima pagina che resta; quelli in più si avviano mentre il primo lavora
+  async function readPages(sheets) {
+    const found = [];
+    let next = 0;
+    reading = sheets.map(() => null);
+    const work = async reader => {
+      await reader.ready;
+      while (next < sheets.length) {
+        const number = (reader.page = next++), sheet = sheets[number];
+        reading[number] = 0;
+        showProgress();
+        const bytes = new Uint8Array(await sheet.arrayBuffer());
+        const answer = await reader.ask({ command: "read", number: number + 1, page: bytes, words: sheet.words ? JSON.stringify(sheet.words) : null }, [bytes.buffer]);
+        const { page, error } = JSON.parse(answer);
+        if (error) throw new Error(sheets.length > 1 ? `Pagina ${number + 1}: ${error}` : error);
+        found[number] = page;
+        reading[number] = "finita";
+        if (reading.some(staves => staves !== "finita")) showProgress();
+      }
+    };
+    while (readers.length < Math.min(sheets.length, mostReaders)) addReader().catch(() => {}); // l'errore lo riceve work
+    await Promise.all(readers.map(work));
+    await readers[0].ask({ command: "open", pages: JSON.stringify(found) });
   }
 
   async function toPng(width, height, draw) {
@@ -171,13 +211,11 @@
     pages = sheets.map(sheet => URL.createObjectURL(sheet));
     await navigator.serviceWorker?.ready;
     await fetchLibrary();
+    begun = performance.now();
+    state = { status: "avvio", label: "Avvio il programma…" };
     booted ??= boot();
     await booted;
-    const bytes = await Promise.all(sheets.map(async s => new Uint8Array(await s.arrayBuffer())));
-    showProgress({ done: 0, total: sheets.length, staves: 0 });
-    begun = performance.now();
-    const problem = await reader.ask({ command: "read", pages: bytes, words: sheets.map(s => s.words ? JSON.stringify(s.words) : null) }, bytes.map(b => b.buffer));
-    if (problem) throw new Error(problem);
+    await readPages(sheets);
     begun = Math.round((performance.now() - begun) / 1000);
     state = { status: "pronto" };
   }
@@ -196,19 +234,19 @@
     },
     status: async () => state,
     score: async () => ({
-      ...JSON.parse(await reader.ask({ command: "overview" })),
+      ...JSON.parse(await readers[0].ask({ command: "overview" })),
       note: `Letto in ${begun} secondi ${graphics.length ? "con la scheda grafica" : "con il solo processore"}. `,
     }),
     page: (_, number) => pages[number - 1],
     async generate(_, body) {
-      const result = JSON.parse(await reader.ask({ command: "generate", body: JSON.stringify(body) }));
+      const result = JSON.parse(await readers[0].ask({ command: "generate", body: JSON.stringify(body) }));
       if (result.error) throw new Error(result.error);
       preview ??= caller(new Worker("./anteprima.js", { type: "module" }));
       return { warnings: result.warnings, preview: await preview.ask({ musicxml: result.musicxml }) };
     },
     async download(_, kind, title) {
       const name = `${title.replace(/[\\/:*?"<>|\p{C}\s]+/gu, " ").replace(/^[. ]+/, "").slice(0, 100).trim() || "spartito"}.${kind}`;
-      const file = new File([await reader.ask({ command: "file", kind })], name, { type: { mid: "audio/midi", mscz: "application/octet-stream", musicxml: "application/xml" }[kind] });
+      const file = new File([await readers[0].ask({ command: "file", kind })], name, { type: { mid: "audio/midi", mscz: "application/octet-stream", musicxml: "application/xml" }[kind] });
       // Un'app installata su iPhone non ha la cartella dei download: si passa dalla condivisione
       if (phone && navigator.canShare?.({ files: [file] })) {
         try { return await navigator.share({ files: [file] }); }
@@ -218,7 +256,7 @@
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     },
-    reading: () => reader.ask({ command: "reading" }), // per i controlli automatici
+    reading: () => readers[0].ask({ command: "reading" }), // per i controlli automatici
   };
 
   // Una versione nuova si attiva da sola, ricaricando la pagina, finché non si è cominciato a lavorare
@@ -238,6 +276,11 @@
     const notice = document.getElementById("notice"), link = Object.assign(document.createElement("a"), { href: "./licenze.html", textContent: "Licenze e codice sorgente" });
     link.style.color = "inherit";
     const size = (await missing().catch(() => [])).reduce((s, f) => s + f.size, 0);
+    // Se è già tutto scaricato l'avvio si fa adesso, mentre si sceglie il file
+    if (assets && !size && !phone && self.crossOriginIsolated) {
+      await navigator.serviceWorker?.ready;
+      if (!booted) (booted = boot()).catch(error => { console.debug("Avvio anticipato non riuscito:", error); stop(); });
+    }
     notice.append("Lo spartito resta sul tuo dispositivo. ", size ? `Alla prima lettura l'app scarica circa ${Math.round(size / 1e6)} MB: meglio con il Wi-Fi. ` : "L'app è pronta anche senza connessione. ", link, assets?.version ? ` · Versione ${assets.version}` : "");
   });
 })();
