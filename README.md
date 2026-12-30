@@ -68,6 +68,9 @@ prova a installare la versione per computer.
 Le librerie di `package.json` le installa Cloudflare da solo. Le intestazioni necessarie sono in
 `web/src/_headers`; i modelli vengono divisi in pezzi per stare nel limite di 25 MB a file.
 
+A ogni pubblicazione l'app si aggiorna da sola alla prima apertura con la connessione, se è aperta in
+una scheda sola. In fondo alla pagina iniziale c'è la versione, cioè il commit pubblicato.
+
 Versioni e impronte di ciò che viene scaricato sono in `web/sources.json` e `web/package-lock.json`.
 
 | File in `web/src` | Compito |

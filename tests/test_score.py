@@ -309,6 +309,46 @@ def test_ocr_noise_is_not_lyrics():
     assert build_score([page([staff(tokens)], words=noise)]).lyrics_parts == []
 
 
+def sung(words, notes=(200, 400, 600, 800)):
+    tokens = HEAD + [n("4", "C4", x=x) for x in notes] + [BAR]
+    return build_score([page([staff(tokens)], words=words)])
+
+
+VERSE = [word("Can", 185, 180), word("-", 300, 180), word("ta", 390, 180), word("con", 585, 180), word("me.", 785, 180)]
+
+
+@pytest.mark.parametrize("start", ["©", "Riproduzione"])
+def test_legal_notice_is_not_a_verse(start):
+    notice = [word(start, 60, 230)] + [word("vietata", 100 + 22 * i, 230 + 12 * (i % 3)) for i in range(40)]
+    score = sung(VERSE + notice)
+    notes = lyric_notes(score, 0, 0, 1)
+    assert lyrics_to_text(notes, 1) == "Can-ta con me."
+    assert all(set(e.lyrics) == {1} for e in notes)
+
+
+def test_legal_notice_does_not_replace_the_verse_of_another_staff():
+    voice = HEAD + [n("4", "C4", x=x) for x in (200, 400, 600, 800)] + [BAR]
+    notice = [word("©", 60, 330)] + [word("vietata", 100 + 22 * i, 330 + 12 * (i % 3)) for i in range(40)]
+    score = build_score([page([staff(voice), staff(HEAD + WHOLE, top=260)], words=VERSE + notice)])
+    assert score.lyrics_parts == [0]
+
+
+def test_elision_drawn_as_a_separate_word():
+    words = [word("re", 190, 180), word("_", 209, 180), word("è", 217, 180), word("_", 226, 180), word("il", 234, 180), word("mio", 390, 180), word("pa", 585, 180), word("ne", 785, 180)]
+    assert lyrics_to_text(lyric_notes(sung(words), 0, 0, 1), 1) == "re‿è‿il mio pa ne"
+
+
+def test_extension_line_is_not_an_elision():
+    words = [word("una", 185, 180), {**word("_", 216, 180), "x1": 560}, word("mensa", 575, 180), word("mia", 785, 180)]
+    assert "‿" not in lyrics_to_text(lyric_notes(sung(words), 0, 0, 1), 1)
+
+
+def test_final_syllable_with_a_period_and_too_many_syllables():
+    assert lyrics_to_text(lyric_notes(sung([word("anima", 190, 180), word("mi", 590, 180), word("-", 700, 180), word("a.", 790, 180)]), 0, 0, 1), 1) == "anima _ mi-a."
+    crowded = [word("Il", 170, 180), word("tuo", 200, 180), word("ba", 390, 180), word("-", 480, 180), word("ston", 580, 180), word("va", 790, 180)]
+    assert lyrics_to_text(lyric_notes(sung(crowded), 0, 0, 1), 1) == "Il~tuo ba-ston va"
+
+
 def test_quarter_of_an_incomplete_triplet():
     tokens = HEAD + [n("2.", "C4", x=200), n("4", "C4", x=600), n("12", "E4", x=800), BAR]
     score = build_score([page([staff(tokens)])])

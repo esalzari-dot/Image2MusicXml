@@ -11,7 +11,9 @@ import hashlib
 import io
 import json
 import re
+import os
 import shutil
+import subprocess
 import sys
 import time
 import urllib.request
@@ -174,6 +176,17 @@ def build_program(wheels: list[zipfile.ZipFile]) -> bytes:
     return packed.getvalue()
 
 
+def commit() -> str:
+    """Il commit pubblicato: l'app lo mostra, così si capisce quale versione si sta usando."""
+    found = os.environ.get("CF_PAGES_COMMIT_SHA") or os.environ.get("WORKERS_CI_COMMIT_SHA")
+    if not found:
+        try:
+            found = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return ""
+    return found.strip()[:7]
+
+
 def main() -> None:
     if not MODULES.is_dir():
         sys.exit("Mancano le librerie JavaScript: esegui prima «npm ci» nella cartella web")
@@ -192,7 +205,7 @@ def main() -> None:
         library.append({"url": url, "size": file.stat().st_size} | ({"gpu": True} if only_gpu else {}))
 
     put("app.zip", build_program(list(wheels.values())))
-    put("assets.json", json.dumps({"library": library, "models": models, "gpu": gpu}, ensure_ascii=False).encode())
+    put("assets.json", json.dumps({"library": library, "models": models, "gpu": gpu, "version": commit()}, ensure_ascii=False).encode())
     for script in ("app.js", "lettore.js", "motore.js", "anteprima.js"):
         text = (SOURCE / script).read_text("utf-8")
         for name, folder in folders.items():

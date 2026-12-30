@@ -3,7 +3,7 @@
   const LIBRARY = "libreria"; // stesso nome in sw.js
   const MAX_PIXELS = 12e6; // le foto da 48 megapixel non aiutano la lettura e riempiono la memoria
   const PDF_DPI = 250;
-  let state = { status: "preparazione" }, pages = [], engine, reader, preview, booted, assets, begun, graphics = [];
+  let state = { status: "preparazione" }, pages = [], engine, reader, preview, booted, assets, begun, used = false, graphics = [];
 
   const phone = /iPhone|iPad|Android/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const wish = new URLSearchParams(location.search).get("gpu"); // ?gpu=0 la esclude, ?gpu=1 la impone
@@ -186,6 +186,7 @@
     remembers: false,
     async start(files) {
       if (!self.crossOriginIsolated) throw new Error("Questo browser non offre le funzioni necessarie. Aggiornalo, oppure usa Safari, Chrome o Edge recenti.");
+      used = true;
       work(files).catch(error => {
         console.error(error);
         stop();
@@ -220,12 +221,23 @@
     reading: () => reader.ask({ command: "reading" }), // per i controlli automatici
   };
 
-  navigator.serviceWorker?.register("./sw.js");
+  // Una versione nuova si attiva da sola, ricaricando la pagina, finché non si è cominciato a lavorare
+  async function update() {
+    const service = navigator.serviceWorker;
+    if (!service) return;
+    for (const kind of ["change", "drop"]) addEventListener(kind, () => { used = true; }, { capture: true, once: true }); // pagine già scelte
+    if (service.controller) service.addEventListener("controllerchange", () => { if (!used) location.reload(); }, { once: true });
+    const registration = await service.register("./sw.js");
+    const replace = () => { if (!used && service.controller) registration.waiting?.postMessage("subentra"); };
+    replace();
+    registration.addEventListener("updatefound", () => registration.installing?.addEventListener("statechange", replace));
+  }
+  update().catch(error => console.debug("Aggiornamento non riuscito:", error));
   addEventListener("DOMContentLoaded", async () => {
     document.getElementById("waitHint").textContent = "Tieni aperta questa pagina. Lo spartito resta sul tuo dispositivo.";
     const notice = document.getElementById("notice"), link = Object.assign(document.createElement("a"), { href: "./licenze.html", textContent: "Licenze e codice sorgente" });
     link.style.color = "inherit";
     const size = (await missing().catch(() => [])).reduce((s, f) => s + f.size, 0);
-    notice.append("Lo spartito resta sul tuo dispositivo. ", size ? `Alla prima lettura l'app scarica circa ${Math.round(size / 1e6)} MB: meglio con il Wi-Fi. ` : "L'app è pronta anche senza connessione. ", link);
+    notice.append("Lo spartito resta sul tuo dispositivo. ", size ? `Alla prima lettura l'app scarica circa ${Math.round(size / 1e6)} MB: meglio con il Wi-Fi. ` : "L'app è pronta anche senza connessione. ", link, assets?.version ? ` · Versione ${assets.version}` : "");
   });
 })();
