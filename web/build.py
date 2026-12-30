@@ -158,6 +158,25 @@ def build_libraries(sources: dict) -> dict[str, str]:
     return folders
 
 
+# ONNX Runtime copia ogni ingresso nella memoria di WebAssembly a ogni esecuzione. Quelli marcati con
+# «kept» si copiano una volta sola: per il modello delle note sono 40 MB in meno a ogni simbolo.
+COPY = "else m=w.byteLength,l=s._malloc(m),n.push(l),s.HEAPU8.set(new Uint8Array(w.buffer,w.byteOffset,m),l)}}"
+KEEP = (
+    "else m=w.byteLength,l=w.kept?.at,l||(l=s._malloc(m),s.HEAPU8.set(new Uint8Array(w.buffer,w.byteOffset,m),l),"
+    "w.kept?(w.kept.at=l,w.kept.free=()=>s._free(l)):n.push(l))}}"
+)
+
+
+def keep_inputs(folder: str) -> None:
+    script = DIST / folder / "ort.wasm.min.mjs"
+    text = script.read_text("utf-8")
+    if text.count(COPY) != 1:
+        sys.exit("ONNX Runtime è cambiato: aggiorna COPY e KEEP in build.py")
+    # Nome nuovo perché il contenuto non è più quello della versione pubblicata: le copie già scaricate restano valide a vita
+    (DIST / folder / "ort.wasm.kept.mjs").write_text(text.replace(COPY, KEEP), "utf-8")
+    script.unlink()
+
+
 def build_program(wheels: list[zipfile.ZipFile]) -> bytes:
     """app.zip: il nostro codice Python, i sostituti per il browser e le librerie di solo Python."""
     content = {}
@@ -195,6 +214,7 @@ def main() -> None:
     wheels = {w["name"]: zipfile.ZipFile(io.BytesIO(download(w["url"], w["sha256"]))) for w in sources["wheels"]}
     models = build_models(sources, wheels["rapidocr"])
     folders = build_libraries(sources)
+    keep_inputs(folders["onnxruntime"])
     # La variante di ONNX Runtime per la scheda grafica supera il limite di Cloudflare: va divisa anche lei
     engine = (MODULES / "onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.wasm").read_bytes()
     gpu = {"size": len(engine), "parts": put_parts(engine)}

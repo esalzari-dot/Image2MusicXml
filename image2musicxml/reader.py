@@ -23,6 +23,9 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 PDF_DPI = 250
 _lock = threading.Lock()  # i modelli non sono pensati per girare in parallelo
 _ocr = None
+# Chi può far lavorare i modelli in parallelo (la PWA) viene avvisato qui appena si sa dove sono i
+# pentagrammi: può cominciare a leggere note e testo prima che gli vengano chiesti.
+look_ahead: Callable | None = None
 
 
 class UnreadableInput(Exception):
@@ -153,7 +156,7 @@ def _get_ocr():
 # --- note ---------------------------------------------------------------------------------
 
 
-def _read_staves(path: Path) -> list[dict]:
+def _read_staves(path: Path, page: np.ndarray, gray: np.ndarray) -> list[dict]:
     from homr.main import (
         NoStaffDetectedError,
         ProcessingConfig,
@@ -195,37 +198,38 @@ def _read_staves(path: Path) -> list[dict]:
         px, py = to_input((float(x), float(y)))
         return [round(float(px), 1), round(float(py), 1)]
 
-    systems = []
-    index = 0
-    for row in rows:
-        staves = []
-        for staff in row.staffs:
-            symbols = parse_staff_image(debug, index, staff, image, regions, config, to_input)
-            index += 1
-            if not symbols:
-                continue
-            grid = []
-            for g in staff.grid[:: max(1, len(staff.grid) // 24)] + [staff.grid[-1]]:
-                line = [point(g.x, y) for y in g.y]
-                grid.append([line[0][0], [p[1] for p in line]])
-            tokens = []
-            for s in symbols:
-                at = s.image_coordinates or (None, None)
-                tokens.append(
-                    [s.rhythm, s.pitch, s.lift, s.articulation, s.slur, s.position]
-                    + [None if v is None else round(float(v), 1) for v in at]
-                )
-            staves.append(
-                {
-                    "grand": bool(staff.is_grandstaff),
-                    "grid": grid,
-                    "unit": float(np.median(np.diff(np.array([g[1][:5] for g in grid]), axis=1))),
-                    "heads": sorted(point(*n.center) for n in staff.get_notes()),
-                    "tokens": tokens,
-                }
+    def shape(staff) -> dict:
+        grid = []
+        for g in staff.grid[:: max(1, len(staff.grid) // 24)] + [staff.grid[-1]]:
+            line = [point(g.x, y) for y in g.y]
+            grid.append([line[0][0], [p[1] for p in line]])
+        return {
+            "grand": bool(staff.is_grandstaff),
+            "grid": grid,
+            "unit": float(np.median(np.diff(np.array([g[1][:5] for g in grid]), axis=1))),
+            "heads": sorted(point(*n.center) for n in staff.get_notes()),
+        }
+
+    found = [(row_no, staff, shape(staff)) for row_no, row in enumerate(rows) for staff in row.staffs]
+    if look_ahead:
+        look_ahead(page, gray, [staff for _, staff, _ in found], [s for *_, s in found], image, regions, debug)
+    systems: list[dict] = []
+    last_row = None
+    for index, (row_no, staff, described) in enumerate(found):
+        symbols = parse_staff_image(debug, index, staff, image, regions, config, to_input)
+        if not symbols:
+            continue
+        tokens = []
+        for s in symbols:
+            at = s.image_coordinates or (None, None)
+            tokens.append(
+                [s.rhythm, s.pitch, s.lift, s.articulation, s.slur, s.position]
+                + [None if v is None else round(float(v), 1) for v in at]
             )
-        if staves:
-            systems.append({"staves": staves})
+        if row_no != last_row:
+            systems.append({"staves": []})
+            last_row = row_no
+        systems[-1]["staves"].append(described | {"tokens": tokens})
     return systems
 
 
@@ -401,27 +405,36 @@ def _read_text(
     return words, chords, tempo
 
 
-def _page_words(image: np.ndarray, systems: list[dict]) -> list[dict]:
-    """OCR a strisce, tagliate a metà dei pentagrammi: così il testo resta grande anche su pagine fitte."""
-    staves = [s for row in systems for s in row["staves"]]
+def _cuts(height: int, staves: list[dict]) -> list[tuple[int, int]]:
+    """Strisce di pagina tagliate a metà dei pentagrammi: così il testo resta grande anche su pagine fitte."""
     cuts = [0]
     for staff in staves:
         middle = int(np.mean([np.mean(g[1]) for g in staff["grid"]]))
         if middle - cuts[-1] > 6 * staff["unit"]:
             cuts.append(middle)
-    cuts.append(image.shape[0])
+    cuts.append(height)
+    return list(zip(cuts, cuts[1:]))
+
+
+def _strip(image: np.ndarray, unit: float, a: int, b: int) -> tuple[np.ndarray, int, float]:
+    """L'immagine di una striscia: (immagine, riga da cui parte, ingrandimento)."""
+    # Una pagina curva può spingere il testo oltre il taglio: un po' di margine su entrambi i lati
+    margin = int(2 * unit)
+    top, bottom = max(0, a - margin), min(image.shape[0], b + margin)
+    strip = image[top:bottom]
+    # Ingrandire serve solo se la foto è piccola; su testo già nitido peggiora la lettura
+    scale = min(2.0, 14 / unit, 2000 / max(strip.shape[:2]))
+    if unit < 9 and scale > 1.05:
+        return cv2.resize(strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC), top, scale
+    return strip, top, 1.0
+
+
+def _page_words(image: np.ndarray, systems: list[dict]) -> list[dict]:
+    """OCR di tutta la pagina, una striscia alla volta."""
+    staves = [s for row in systems for s in row["staves"]]
     words = []
-    for number, (a, b) in enumerate(zip(cuts, cuts[1:])):
-        # Una pagina curva può spingere il testo oltre il taglio: un po' di margine su entrambi i lati
-        margin = int(2 * staves[0]["unit"])
-        top, bottom = max(0, a - margin), min(image.shape[0], b + margin)
-        strip = image[top:bottom]
-        # Ingrandire serve solo se la foto è piccola; su testo già nitido peggiora la lettura
-        scale = min(2.0, 14 / staves[0]["unit"], 2000 / max(strip.shape[:2]))
-        if staves[0]["unit"] < 9 and scale > 1.05:
-            strip = cv2.resize(strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        else:
-            scale = 1.0
+    for number, (a, b) in enumerate(_cuts(image.shape[0], staves)):
+        strip, top, scale = _strip(image, staves[0]["unit"], a, b)
         for word in _ocr_words(strip, 0, top, scale):
             if a <= word["y"] < b:
                 word["row"] += 1000 * number
@@ -574,7 +587,7 @@ def read_page(path: Path) -> dict:
     with _lock:
         image = cv2.imread(str(path))
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        systems = _read_staves(path)
+        systems = _read_staves(path, image, gray)
         for row in systems:
             for staff in row["staves"]:
                 staff["contrast"] = round(_staff_contrast(gray, staff), 3)

@@ -14,8 +14,7 @@ from pyodide.ffi import to_js
 _AS_SENT = {"float32", "float64", "int64", "int32", "uint8", "bool"}
 
 
-def _call(operation: str, model: str, arrays: dict, options: dict | None = None) -> tuple[dict, dict]:
-    """Manda la richiesta al motore e aspetta la risposta: (informazioni, matrici per nome)."""
+def _request(operation: str, model: str, arrays: dict, options: dict | None) -> tuple[str, list[bytes]]:
     described, payload = [], []
     for name, value in arrays.items():
         value = np.ascontiguousarray(value)
@@ -23,8 +22,16 @@ def _call(operation: str, model: str, arrays: dict, options: dict | None = None)
             raise TypeError(f"{name}: tipo {value.dtype} non gestito")
         described.append({"name": name, "type": value.dtype.name, "dims": list(value.shape)})
         payload.append(value.tobytes())
-    request = {"operation": operation, "model": model, "arrays": described, "options": options or {}}
-    reply = js.askEngine(json.dumps(request), to_js(payload))
+    return json.dumps({"operation": operation, "model": model, "arrays": described, "options": options or {}}), payload
+
+
+def _call(operation: str, model: str, arrays: dict, options: dict | None = None) -> tuple[dict, dict]:
+    """Manda la richiesta al motore e aspetta la risposta: (informazioni, matrici per nome)."""
+    request, payload = _request(operation, model, arrays, options)
+    return _unpack(js.askEngine(request, to_js(payload)))
+
+
+def _unpack(reply) -> tuple[dict, dict]:
     header = json.loads(reply.header)
     data = reply.data.to_bytes()
     result, at = {}, 0
@@ -35,6 +42,17 @@ def _call(operation: str, model: str, arrays: dict, options: dict | None = None)
         result[item["name"]] = np.frombuffer(data, kind, count, at).reshape(item["dims"]).copy()
         at += count * kind.itemsize
     return header["info"], result
+
+
+class Booked:
+    """Una richiesta già mandata al motore, che ci lavora mentre Python prosegue. Si ritira una volta sola."""
+
+    def __init__(self, operation: str, model: str, arrays: dict, options: dict | None = None) -> None:
+        request, payload = _request(operation, model, arrays, options)
+        self._ticket = js.bookEngine(request, to_js(payload))
+
+    def collect(self) -> dict:
+        return _unpack(js.collectEngine(self._ticket))[1]
 
 
 class _Named:
@@ -109,15 +127,22 @@ class InferenceSession:
 
     def run(self, names: list[str] | None, inputs: dict) -> list[np.ndarray]:
         names = names or self._info["outputs"]
+        if len(inputs) == 1:
+            (value,) = inputs.values()
+            if isinstance(value, Booked):  # prenotata da browser.py
+                results = value.collect()
+                return [results[n] for n in names]
         _, results = _call("run", self.model, inputs, {"outputs": names})
         return [results[n] for n in names]
 
+    def highest(self, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(argmax, max) sull'ultimo asse; le righe del gruppo si dividono fra i calcolatori."""
+        name = self._info["inputs"][0]
+        found = _call("run", self.model, {name: value}, {"divide": True, "reduce": "last"})[1]
+        return found["winner"], found["top"]
+
     def run_with_iobinding(self, iobinding: IOBinding) -> None:
         iobinding.results = [OrtValue(v) for v in self.run(iobinding.wanted, iobinding.inputs)]
-
-    def decode(self, inputs: dict, end: int, longest: int) -> dict:
-        """Ciclo di decodifica completo, eseguito accanto al modello (vedi motore.js)."""
-        return _call("decode", self.model, inputs, {"end": end, "longest": longest})[1]
 
 
 def get_available_providers() -> list[str]:

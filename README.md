@@ -51,6 +51,10 @@ Su un computer con scheda grafica, anche integrata, i modelli pesanti passano a 
 verifica automatica: stessi numeri del processore e meno tempo. Per confrontare si può aggiungere
 `?gpu=0` all'indirizzo, che la esclude. Finita la lettura, l'app scrive quanto ha impiegato e come.
 
+Il lavoro si divide fra più calcolatori (worker con una copia dei modelli) e, con più pagine, fra due
+o tre lettori Python; quanti, dipende dai core e dalla memoria. Sui telefoni ce n'è uno solo. Quando i
+modelli sono già scaricati, su un computer il programma si avvia all'apertura della pagina.
+
 ### Pubblicarla su Cloudflare
 
 Collega il repository da *Workers & Pages* e imposta:
