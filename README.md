@@ -65,6 +65,10 @@ Collega il repository da *Workers & Pages* e imposta:
 Senza `web` come cartella di partenza la costruzione fallisce con `pip install .`: Cloudflare
 prova a installare la versione per computer.
 
+Il ramo di produzione è `main`: ogni unione avvia una nuova pubblicazione. Se in *Deployments* non
+compare nulla, controlla in *Settings → Build* che Cloudflare abbia ancora accesso al repository su
+GitHub; una volta ricollegato, la pubblicazione riparte dal commit successivo.
+
 Le librerie di `package.json` le installa Cloudflare da solo. Le intestazioni necessarie sono in
 `web/src/_headers`; i modelli vengono divisi in pezzi per stare nel limite di 25 MB a file.
 
