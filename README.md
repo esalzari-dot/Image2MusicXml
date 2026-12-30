@@ -25,7 +25,8 @@ image2musicxml
 ```
 
 Si apre una pagina nel browser: carica le pagine, scegli il pentagramma per la tablatura,
-controlla le battute segnalate, correggi testo e accordi, scarica i file.
+controlla le battute segnalate, correggi testo e accordi, scarica i file. Il titolo scritto in cima
+alla prima pagina diventa il titolo dello spartito e il nome dei file; si può correggere.
 
 Senza interfaccia:
 
