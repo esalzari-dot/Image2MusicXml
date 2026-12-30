@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from fractions import Fraction as F
 
+from .diagrams import lowest_pitch
 from .reader import LATIN, SEMITONES, line_y, matches_diagram, parse_chord, phrases
 
 STEPS = "CDEFGAB"
@@ -210,19 +211,60 @@ class _StaffReader:
     def __init__(self) -> None:
         self.clef_octave = {0: 0, 1: 0}
         self.shift = {0: 0, 1: 0}
+        self.repaired = False  # l'ultima battuta è stata aggiustata togliendo un punto di troppo
 
     def events(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F]:
         for hand, clef in measure.clefs:
             self.clef_octave[hand] = -1 if clef.endswith("8vb") else 1 if clef.endswith("8va") else 0
+        self.repaired = False
+        tokens = [t for group in measure.groups for t in group]
+        if tokens and all(t[0].startswith(("rest", "measureRest")) for t in tokens):
+            # Solo pause: è la pausa di tutta la battuta, qualunque valore il modello le abbia dato
+            hands: dict[int, list[Event]] = {0: [], 1: []}
+            for hand in {_hand(t) for t in tokens}:
+                hands[hand].append(Event(F(0), nominal, F(4), x=next(t[6] for t in tokens if _hand(t) == hand)))
+            return hands, nominal
+        before = dict(self.shift)
         result = self._best_layout(measure, nominal)
         if result[1] > nominal:
+            after, self.shift = self.shift, dict(before)
+            held = self._held_layout(measure, nominal)
+            if held:
+                return held
+            self.shift = after
             for repaired in _completed_triplets(measure):
                 saved = dict(self.shift)
                 again = self._best_layout(repaired, nominal)
                 if again[1] == nominal:
                     return again
                 self.shift = saved
+            undotted = []
+            for repaired in _without_a_dot(measure):
+                self.shift = dict(before)
+                again = self._best_layout(repaired, nominal)
+                if again[1] == nominal:
+                    undotted.append((again, dict(self.shift)))
+            self.shift = after
+            if len(undotted) == 1:
+                self.repaired = True
+                again, self.shift = undotted[0]
+                return again
         return result
+
+    def _held_layout(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F] | None:
+        """Una nota che dura tutta la battuta e, sotto, altre note che entrano dopo: finiscono insieme alla battuta."""
+        groups = measure.groups
+        if len(groups) < 2 or any("_" not in t[0] or _duration(t[0])[0] != nominal for t in groups[0]):
+            return None
+        first, _ = self._layout(replace(measure, groups=groups[:1]), nominal, "ends")
+        rest, length = self._best_layout(replace(measure, groups=groups[1:]), nominal)
+        if not 0 < length <= nominal:
+            return None
+        for hand, events in rest.items():
+            for event in events:
+                event.onset += nominal - length
+            first[hand] += events
+        return first, nominal
 
     def _best_layout(self, measure: _Measure, nominal: F) -> tuple[dict[int, list[Event]], F]:
         # Con più voci la nota dopo può partire quando finisce la più corta ancora in corso,
@@ -283,6 +325,15 @@ class _StaffReader:
         return hands, total
 
 
+def _without_a_dot(measure: _Measure):
+    """Battute in cui una nota perde il punto: spesso era un respiro o una macchia."""
+    for place, group in enumerate(measure.groups):
+        for rhythm in {t[0] for t in group if t[0].startswith("note") and t[0].endswith(".")}:
+            groups = list(measure.groups)
+            groups[place] = [[t[0][:-1], *t[1:]] if t[0] == rhythm else t for t in group]
+            yield replace(measure, groups=groups)
+
+
 def _completed_triplets(measure: _Measure):
     """Battute corrette in cui la nota accanto a una terzina incompleta è anch'essa di terzina.
 
@@ -337,11 +388,32 @@ def _signature(staff: dict) -> dict:
     return {
         "grand": staff["grand"],
         "clef": clefs[0] if clefs else "",
+        "label": staff.get("label", ""),
         "pitch": sum(pitches) / len(pitches) if pitches else None,
     }
 
 
-def _all_slots(systems: list, layout: list[dict]) -> list[tuple[int, ...]]:
+def _words_of(label: str) -> list[str]:
+    """'B. Clarinet in Bb' -> ['b', 'clarinet']"""
+    return re.findall(r"[^\W\d_]+", re.sub(r"\bin\s+[A-G].*$", "", label).lower())
+
+
+def _same_name(short: str, full: str) -> bool | None:
+    """L'abbreviazione corrisponde al nome per esteso? None se uno dei due manca."""
+
+    def fits(a: str, b: str) -> bool:
+        letters = iter(b)
+        return a[0] == b[0] and all(c in letters for c in a)
+
+    a, b = _words_of(short), _words_of(full)
+    if not a or not b:
+        return None
+    if len(a) == len(b):
+        return all(map(fits, a, b))
+    return len("".join(a)) >= 3 and fits("".join(a), "".join(b))  # 'Cbsn.' e 'Contra Bassoon'
+
+
+def _all_slots(systems: list, layout: list[dict], full: int) -> list[tuple[int, ...]]:
     """A quali parti corrispondono i pentagrammi di ogni sistema, anche quando ne mostra di meno.
 
     I sistemi consecutivi fatti allo stesso modo si decidono insieme: le voci non si scambiano a ogni riga.
@@ -355,12 +427,14 @@ def _all_slots(systems: list, layout: list[dict]) -> list[tuple[int, ...]]:
             total += 100 * (a["grand"] != b["grand"]) + 5 * (a["clef"] != b["clef"])
             if a["pitch"] is not None and b["pitch"] is not None:
                 total += abs(a["pitch"] - b["pitch"]) / 7
+            total += {True: -20, False: 20, None: 0}[_same_name(a["label"], b["label"])]
             total -= 0.01 * slot
-        return total
+        # Di solito tace un blocco di strumenti vicini, non uno qua e uno là
+        return total + 0.5 * sum(b - a > 1 for a, b in zip(slots, slots[1:]))
 
     def silent_after(number: int) -> set[int]:
         """Parti che nel sistema completo dopo questi cominciano con una pausa: probabilmente tacevano già prima."""
-        if number >= len(systems) or len(systems[number][1]) != len(layout):
+        if number >= len(systems) or len(systems[number][1]) != full:
             return set()
         starts = [next((t[0] for t in staff["tokens"] if t[0].startswith(("note", "rest", "measureRest"))), "") for staff in systems[number][1]]
         return {slot for slot, start in enumerate(starts) if start.startswith(("rest", "measureRest"))}
@@ -372,6 +446,76 @@ def _all_slots(systems: list, layout: list[dict]) -> list[tuple[int, ...]]:
         options = itertools.combinations(range(len(layout)), len(alike[0]))
         result += [min(options, key=lambda slots: sum(cost(own, slots) for own in alike) + 2 * len(alike) * len(silent & set(slots)))] * len(alike)
     return result
+
+
+def _close_octave_shifts(staff: dict, page: dict) -> list[list]:
+    """Un 8va di cui non si è letta la fine si ferma dove c'è scritto «loco»."""
+    result: list[list] = []
+    waiting = None  # il segno di 8va ancora aperto
+    for token in staff["tokens"]:
+        if token[0] == "octaveShiftStop":
+            waiting = None
+        elif token[0].startswith("octaveShift"):
+            waiting = token
+        elif waiting and token[6] is not None and waiting[6] is not None and token[0].startswith(("note", "rest")):
+            size = staff["unit"]
+            ends = [
+                w["x0"] for w in page["words"]
+                if w["text"].strip(" .").lower() == "loco" and abs(w["y"] - (waiting[7] or w["y"])) < 3 * size and w["x0"] > waiting[6]
+            ]  # fmt: skip
+            if ends and token[6] > min(ends) - 0.5 * size:
+                stop = ["octaveShiftStop", *waiting[1:]]
+                # Non in mezzo a un accordo: il segno va prima del gruppo
+                at = len(result)
+                while at >= 2 and result[at - 1][0] == "chord":
+                    at -= 2
+                result.insert(at, stop)
+                waiting = None
+        result.append(token)
+    return result
+
+
+# Quanto un pentagramma scritto con altre alterazioni suona sotto (semitoni, gradi), secondo la differenza di chiave
+_SOUNDS = {2: (-2, -1), 1: (-7, -4), -1: (-5, -3), 3: (-9, -5), -3: (-3, -2)}
+_TRANSPOSING = re.compile(
+    r"\bin\s+[A-G]|clarin|horn|\bcorn[oi]\b|sax|trumpet|tromb[ae]\b|cornet|alto flute|flauto contralto|corno inglese", re.I
+)
+_OCTAVE_LOWER = re.compile(r"\bb(ass|asso)?\.? cl|clarin\w* basso|tenor sax|sax\w* tenore|bari", re.I)
+
+
+def _transpositions(systems: list, all_slots: list, layout: list[dict]) -> dict[int, tuple[int, int]]:
+    """Pentagrammi di strumenti traspositori: slot -> (semitoni, gradi) da aggiungere per avere i suoni reali.
+
+    Servono sia il nome sia un'armatura diversa dagli altri: una chiave letta male da sola non basta.
+    """
+    named = {slot for slot, s in enumerate(layout) if _TRANSPOSING.search(s["label"])}
+    differences: dict[int, Counter] = {}
+    for (_, staves), slots in zip(systems, all_slots):
+        keys = {slot: next((int(t[0].split("_")[1]) for t in s["tokens"] if t[0].startswith("keySignature")), None) for slot, s in zip(slots, staves)}
+        usual = Counter(k for slot, k in keys.items() if k is not None and slot not in named)
+        if not usual:
+            continue
+        for slot in named & set(keys):
+            if keys[slot] is not None:
+                differences.setdefault(slot, Counter())[keys[slot] - usual.most_common(1)[0][0]] += 1
+    result = {}
+    for slot, counts in differences.items():
+        shift = _SOUNDS.get(counts.most_common(1)[0][0])
+        if shift:
+            lower = bool(_OCTAVE_LOWER.search(layout[slot]["label"]))
+            result[slot] = (shift[0] - 12 * lower, shift[1] - 7 * lower)
+    return result
+
+
+def _to_sounding(part: Part, semitones: int, degrees: int) -> None:
+    for note in (n for events in part.measures for e in events for n in e.notes):
+        midi = note.midi + semitones
+        place = STEPS.index(note.step) + 7 * note.octave + degrees
+        note.step, note.octave = STEPS[place % 7], place // 7
+        note.alter = 0
+        note.alter = midi - note.midi
+    if semitones <= -12:
+        part.clefs = {m: "G2_8vb" if c == "G2" else c for m, c in part.clefs.items()}
 
 
 def _align_heads(staff: dict, events: list[tuple[Event, str]]) -> None:
@@ -507,7 +651,7 @@ def build_score(pages: list[dict], title: str = "") -> Score:
     systems = []
     for page_no, page in enumerate(pages):
         for row in page["systems"]:
-            staves = [s for s in row["staves"] if not _is_phantom(s, usual)]
+            staves = [{**s, "tokens": _close_octave_shifts(s, page)} for s in row["staves"] if not _is_phantom(s, usual)]
             if staves:
                 systems.append((page_no, staves))
     if not systems:
@@ -517,6 +661,14 @@ def build_score(pages: list[dict], title: str = "") -> Score:
     # Le parti sono quelle del sistema più completo
     biggest = max(systems, key=lambda s: (len(s[1]), sum(len(x["tokens"]) for x in s[1])))[1]
     layout = [_signature(s) for s in biggest]
+    full = len(layout)
+    for slot, signature in enumerate(layout):
+        # Il nome per esteso di solito c'è solo sulla prima pagina
+        names = [staves[slot].get("label", "") for _, staves in systems if len(staves) == full]
+        signature["label"] = max(names, key=lambda name: len("".join(_words_of(name))))
+    # Un pianoforte che compare solo in altri sistemi è una parte in più: altrimenti perderebbe la mano sinistra
+    pianos = max(([s for s in staves if s["grand"]] for _, staves in systems), key=len)
+    layout += [_signature(s) for s in pianos[sum(s["grand"] for s in layout) :]]
     offsets = []  # prima parte di ogni pentagramma (un doppio rigo vale due parti)
     for signature in layout:
         offsets.append(len(score.parts))
@@ -533,13 +685,21 @@ def build_score(pages: list[dict], title: str = "") -> Score:
     last_volta = -9
     placed_systems = []
     guessed = _guess_time(systems)
-    all_slots = _all_slots(systems, layout)
+    all_slots = _all_slots(systems, layout, full)
+    transposing = _transpositions(systems, all_slots, layout)
+    seen: set[int] = set()
     for system_no, (page_no, staves) in enumerate(systems):
         slots = all_slots[system_no]
         split = {slot: _split_measures(staff["tokens"]) for slot, staff in zip(slots, staves)}
         counts = Counter(len(m) for m in split.values())
         count = max(counts, key=lambda c: (counts[c], c))
         first = len(score.info)
+        for reader in readers:
+            reader.shift = {0: 0, 1: 0}  # un 8va che continua viene riscritto a ogni riga
+        begins = any(t[0].startswith("timeSignature") for s in staves for t in s["tokens"][:12])
+        if first and begins and not seen & set(slots):
+            score.warn(first, "Da qui suonano solo strumenti che prima non c'erano: se è un altro brano, convertilo da solo")
+        seen |= set(slots)
         if len(counts) > 1:
             count = max(counts)
             score.warn(first, "I pentagrammi di questo sistema hanno un numero di battute diverso: controlla le stanghette")
@@ -558,7 +718,8 @@ def build_score(pages: list[dict], title: str = "") -> Score:
                 time = guessed
                 info.show_time = True
                 score.warn(first, f"Tempo della battuta non leggibile: ho supposto {time[0]}/{time[1]}")
-            keys = [m.key for m in here if m.key is not None]
+            own = [m[i] for slot, m in split.items() if i < len(m) and slot not in transposing]
+            keys = [m.key for m in own or here if m.key is not None]
             if keys:
                 new_key = Counter(keys).most_common(1)[0][0]
                 info.show_key = new_key != key or not score.info
@@ -579,6 +740,8 @@ def build_score(pages: list[dict], title: str = "") -> Score:
             for slot, measures in split.items():
                 measure = measures[i] if i < len(measures) else _Measure()
                 hands, total = readers[slot].events(measure, nominal)
+                if readers[slot].repaired:
+                    score.warn(number, "Ho tolto il punto a una nota, perché la battuta era troppo lunga: controllala")
                 if measure.groups:
                     totals.append(total)
                 for hand, events in hands.items():
@@ -605,6 +768,11 @@ def build_score(pages: list[dict], title: str = "") -> Score:
             _align_heads(staff, ordered)
         placed_systems.append((page_no, staves, slots, first, count))
 
+    for slot, shift in transposing.items():
+        _to_sounding(score.parts[offsets[slot]], *shift)
+    if transposing:
+        names = list(dict.fromkeys(layout[slot]["label"] for slot in sorted(transposing)))
+        score.warn(None, f"Strumenti traspositori riportati in suoni reali: {', '.join(names)}")
     for part in score.parts:
         # Se la parte compare solo più avanti, la sua chiave vale dall'inizio
         if 0 not in part.clefs:
@@ -755,7 +923,7 @@ def _rests(start: F, end: F, voice: int) -> list[Event]:
 # --- testo --------------------------------------------------------------------------------------
 
 _NOT_LYRICS = re.compile(
-    r"^(©|\d+|[mpf]{1,4}|s?fz|cresc\.?|dim\.?|rit\.?|rall\.?|a tempo|(?-i:[A-Z])\.|L\.? ?H\.?|R\.? ?H\.?|all|rights|reserved\.?|"
+    r"^(©|\d+|[mpf]{1,4}[^\w]*|8v[ab]|loco|s?fz|cresc\.?|dim\.?|rit\.?|rall\.?|a tempo|(?-i:[A-Z])\.|L\.? ?H\.?|R\.? ?H\.?|all|rights|reserved\.?|"
     r"copyright|international|secured\.?|srl|D\.?[CS]\.?|fine|coda|=.*|.*=\s*\d+)$",
     re.I,
 )
@@ -1052,6 +1220,8 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
                 if word["y"] > floor:
                     continue
                 x = (word["x0"] + word["x1"]) / 2
+                if word["x1"] < staff["grid"][0][0] + 5 * unit and len(LATIN.findall(word["text"])) > 1:
+                    continue  # sotto la chiave non ci sono note: è l'8 della chiave di tenore o una macchia
                 if not staff["grid"][0][0] - 2 * unit <= x <= staff["grid"][-1][0] + 2 * unit:
                     continue
                 below = (word["y"] - line_y(staff, x, -1)) / unit
@@ -1164,6 +1334,72 @@ def text_to_lyrics(notes: list[Event], verse: int, text: str) -> int:
 # --- accordi ------------------------------------------------------------------------------------
 
 
+def _with_first_fret(chord: dict | None, diagram: dict, words: list[dict]) -> dict:
+    """Il diagramma con il tasto da cui parte: quello scritto accanto («5fr») o quello che dà le note dell'accordo."""
+    if diagram["open"] or not diagram["dots"] or "box" not in diagram:
+        return diagram
+    x0, y0, x1, y1 = diagram["box"]
+    width = x1 - x0
+    written = None
+    for word in words:
+        match = re.fullmatch(r"(\d{1,2})\s*f[rt]?\.?", word["text"].strip(), re.I)
+        if match and -0.1 * width < word["x0"] - x1 < 0.5 * width and y0 - 0.3 * width < word["y"] < y0 + 0.6 * width and 1 < int(match[1]) < 16:
+            written = {**diagram, "first_fret": int(match[1])}
+    if chord is None:
+        return written or diagram
+
+    def explains(candidate: dict) -> bool:
+        root = (SEMITONES[(chord["bass"] or chord["root"])[0]] + ({"b": -1, "#": 1}.get(chord["bass"][1:], 0) if chord["bass"] else chord["alter"])) % 12
+        return matches_diagram(chord, candidate) and lowest_pitch(candidate) == root
+
+    if written and explains(written):
+        return written
+    if matches_diagram(chord, diagram):
+        return diagram
+    return next((c for c in ({**diagram, "first_fret": f} for f in range(2, 13)) if explains(c)), written or diagram)
+
+
+def _moved(chord: dict, semitones: int) -> dict:
+    """Un accordo con le stesse note spostate, da confrontare con un diagramma per chitarra accordata diversamente."""
+    names = {v: k for k, v in SEMITONES.items()}
+
+    def move(value: int) -> tuple[str, int]:
+        value = (value + semitones) % 12
+        return (names[value], 0) if value in names else (names[value - 1], 1)
+
+    root, alter = move(SEMITONES[chord["root"]] + chord["alter"])
+    bass = ""
+    if chord["bass"]:
+        step, sharp = move(SEMITONES[chord["bass"][0]] + {"b": -1, "#": 1}.get(chord["bass"][1:], 0))
+        bass = step + "#" * sharp
+    return {**chord, "root": root, "alter": alter, "bass": bass}
+
+
+def _check_diagrams(score: Score) -> None:
+    """Confronta nomi e diagrammi; se sono tutti spostati della stessa distanza è l'accordatura, non un errore."""
+    pairs = [c for c in score.chords if c.chord and c.diagram]
+
+    def fitting(shift: int) -> int:
+        return sum(matches_diagram(_moved(c.chord, shift), c.diagram) for c in pairs)
+
+    shift = 0
+    if len(pairs) >= 4 and fitting(0) < 0.3 * len(pairs):
+        best = max((1, 2, -1, -2, -3, -4, -5), key=fitting)
+        if fitting(best) >= 0.7 * len(pairs):
+            shift = best
+            how = f"accordata {shift} semiton{'o' if shift == 1 else 'i'} sotto" if shift > 0 else f"con il capotasto al {-shift}° tasto"
+            score.warn(None, f"I diagrammi degli accordi sono per una chitarra {how}: li ho lasciati come stampati")
+    for symbol in pairs:
+        if matches_diagram(_moved(symbol.chord, shift), symbol.diagram):
+            continue
+        lost = {**symbol.chord, "kind": "°"}
+        if not symbol.chord["kind"] and matches_diagram(_moved(lost, shift), symbol.diagram):
+            symbol.chord = lost  # il cerchietto di «Bb°» è così piccolo che spesso non si legge
+            score.warn(symbol.measure, f"Accordo «{chord_label(lost)}»: il ° l'ho ricavato dal diagramma, controllalo")
+        else:
+            score.warn(symbol.measure, f"Il diagramma non corrisponde al nome dell'accordo «{symbol.text or chord_label(symbol.chord)}»: controllalo")
+
+
 def _place_chords(score: Score, pages: list[dict], systems: list, offsets: list[int]) -> None:
     for page_no, page in enumerate(pages):
         rows = [s for s in systems if s[0] == page_no]
@@ -1191,12 +1427,13 @@ def _place_chords(score: Score, pages: list[dict], systems: list, offsets: list[
                 box = [score.info[n].box for n in range(first, first + count)]
                 number = first + min(range(count), key=lambda k: 0 if box[k][1] <= x <= box[k][3] else 1)
                 onset = F(0)
-            score.chords.append(ChordSymbol(number, onset, item["chord"], item["diagram"], item["text"]))
+            diagram = item["diagram"] and _with_first_fret(item["chord"], item["diagram"], page["words"])
+            score.chords.append(ChordSymbol(number, onset, item["chord"], diagram, item["text"]))
             if item["chord"] is None:
                 score.warn(number, "C'è un diagramma di accordo di cui non leggo il nome: scrivilo tu nell'elenco degli accordi")
-            elif item["diagram"]:
-                if not matches_diagram(item["chord"], item["diagram"]):
-                    score.warn(number, f"Il diagramma non corrisponde al nome dell'accordo «{item['text'] or chord_label(item['chord'])}»: controllalo")
+            elif item.get("unsure"):
+                score.warn(number, f"Accordo «{chord_label(item['chord'])}»: il diagramma non si legge e il nome è incerto, controllalo")
+    _check_diagrams(score)
     score.chords.sort(key=lambda c: (c.measure, c.beat))
     names = [c.text for c in score.chords if c.chord]
     score.italian = 2 * sum(bool(re.match("do|re|mi|fa|sol|la|si", name, re.I)) for name in names) > len(names)
@@ -1215,12 +1452,37 @@ def chord_label(chord: dict | None, italian: bool = False) -> str:
     return root + alter + chord["kind"] + (f"/{names.get(bass[0], bass[0])}{bass[1:]}" if bass else "")
 
 
+# Nome sullo spartito -> suono General MIDI
+_PROGRAMS = [
+    (r"piccolo|ottavino", 72), (r"flute|flauto", 73), (r"english horn|corno inglese", 69), (r"oboe", 68), (r"clarin", 71),
+    (r"bassoon|fagott", 70), (r"horn|corn[oi]", 60), (r"trumpet|tromb[ae]\b", 56), (r"trombone", 57), (r"tuba", 58), (r"sax", 65),
+    (r"viola", 41), (r"violoncell|cello", 42), (r"violin", 40), (r"double ?bass|contrabbasso", 43), (r"guitar|chitarra", 25),
+    (r"organ", 19), (r"voice|vocal|voce|canto|coro|choir|sopran|alto|tenor|bariton", 53),
+]  # fmt: skip
+
+
+def _printed_name(label: str) -> str:
+    """Il nome dello strumento se è scritto per esteso; le abbreviazioni non dicono abbastanza."""
+    return label if any(len(w) >= 4 for w in _words_of(label)) else ""
+
+
 def _name_parts(score: Score, layout: list[dict], offsets: list[int]) -> None:
     has_diagrams = any(c.diagram for c in score.chords)
     loose = [o for o, s in zip(offsets, layout) if not s["grand"]]
     number = 1
+    names = {o: _printed_name(s["label"]) for o, s in zip(offsets, layout) if not s["grand"]}
+    choir = any(re.search(r"sopran|tenor", name, re.I) for name in names.values())
+    repeated = Counter(names.values())
+    given: Counter = Counter()
     for index in loose:
         part = score.parts[index]
+        name = names[index]
+        if name and not re.search(r"guitar|chitarra", name, re.I):
+            given[name] += 1
+            part.name = f"{name} {given[name]}" if repeated[name] > 1 else name
+            singer = index in score.lyrics_parts or (choir and re.fullmatch(r"bass|basso|bassi", name, re.I))
+            part.program = 53 if singer else next((program for word, program in _PROGRAMS if re.search(word, name, re.I)), 0)
+            continue
         if index in score.lyrics_parts:
             voice = score.lyrics_parts.index(index) + 1
             part.name, part.program = "Voce" if len(score.lyrics_parts) == 1 else f"Voce {voice}", 53

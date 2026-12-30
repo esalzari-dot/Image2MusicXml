@@ -241,6 +241,13 @@ def find_diagrams(gray: np.ndarray, unit: float) -> list[dict]:
     return found
 
 
+def lowest_pitch(diagram: dict, tuning=(40, 45, 50, 55, 59, 64)) -> int | None:
+    """La nota della corda più grave che suona."""
+    offset = diagram.get("first_fret", 1) - 1
+    played = {s: tuning[s] for s in diagram["open"]} | {s: tuning[s] + f + offset for s, f in diagram["dots"]}
+    return played[min(played)] % 12 if played else None
+
+
 def pitch_classes(diagram: dict, tuning=(40, 45, 50, 55, 59, 64)) -> set[int]:
     """Le note che il diagramma fa suonare, per confrontarle col nome dell'accordo."""
     offset = diagram.get("first_fret", 1) - 1
