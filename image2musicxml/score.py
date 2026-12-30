@@ -755,17 +755,36 @@ def _rests(start: F, end: F, voice: int) -> list[Event]:
 # --- testo --------------------------------------------------------------------------------------
 
 _NOT_LYRICS = re.compile(
-    r"^(©|\d+|[mpf]{1,4}|s?fz|cresc\.?|dim\.?|rit\.?|rall\.?|a tempo|[A-Z]\.|L\.? ?H\.?|R\.? ?H\.?|all|rights|reserved\.?|"
+    r"^(©|\d+|[mpf]{1,4}|s?fz|cresc\.?|dim\.?|rit\.?|rall\.?|a tempo|(?-i:[A-Z])\.|L\.? ?H\.?|R\.? ?H\.?|all|rights|reserved\.?|"
     r"copyright|international|secured\.?|srl|D\.?[CS]\.?|fine|coda|=.*|.*=\s*\d+)$",
     re.I,
 )
+
+
+def _join_elisions(words: list[dict]) -> list[dict]:
+    """'è' '_' 'il' -> 'è_il': nei PDF l'archetto fra due vocali cantate sulla stessa nota è una parola a sé."""
+    out: list[dict] = []
+    waiting = False
+    for word in sorted(words, key=lambda w: w["x0"]):
+        last = out[-1] if out else None
+        size = word["h"]
+        if word["text"].strip() == "_":
+            # Più lungo o lontano dalle lettere è una linea di prolungamento
+            waiting = bool(last) and word["x1"] - word["x0"] < size and word["x0"] - last["x1"] < 0.3 * size and bool(LATIN.search(last["text"][-1:]))
+        elif waiting and word["x0"] - last["x1"] < 0.8 * size and LATIN.match(word["text"]):
+            out[-1] = {**last, "text": f"{last['text']}_{word['text']}", "x1": word["x1"]}
+            waiting = False
+        else:
+            out.append(word)
+            waiting = False
+    return out
 
 
 def _syllables(words: list[dict]) -> list[dict]:
     """Divide una riga di testo in sillabe con la loro posizione."""
     out: list[dict] = []
     hyphen = False
-    for word in sorted(words, key=lambda w: w["x0"]):
+    for word in _join_elisions(words):
         text = word["text"].replace("—", "-").replace("–", "-").replace("·", "-")
         step = (word["x1"] - word["x0"]) / max(1, len(text))
         core = text.rstrip("_ ")
@@ -867,6 +886,12 @@ def _match(syllables: list[dict], notes: list[Event], unit: float) -> None:
     n, m = len(syllables), len(notes)
     if not n or not m:
         return
+    while len(syllables) > m:  # più sillabe che note: si uniscono le più vicine fra loro
+        i = min(range(len(syllables) - 1), key=lambda k: syllables[k + 1]["x"] - syllables[k]["x"])
+        left, right = syllables[i], syllables.pop(i + 1)
+        left["text"] += ("" if left["before"] else " ") + right["text"]
+        left.update(x=(left["x0"] + right["x1"]) / 2, x1=right["x1"], before=right["before"])
+    n = len(syllables)
     infinity = float("inf")
     cost = [[infinity] * (m + 1) for _ in range(n + 1)]
     cost[0] = [0.0] * (m + 1)
@@ -876,11 +901,6 @@ def _match(syllables: list[dict], notes: list[Event], unit: float) -> None:
             # Le parole lunghe sono centrate sulla nota, quelle legate partono dalla nota
             near = min(abs(syllables[i - 1]["x"] - x), abs(syllables[i - 1]["x0"] + unit / 2 - x)) if x is not None else 4 * unit
             cost[i][j] = min(cost[i][j - 1], cost[i - 1][j - 1] + near)
-    if n > m:  # più sillabe che note: le ultime si uniscono
-        for extra in syllables[m:]:
-            syllables[m - 1]["text"] += " " + extra["text"]
-        del syllables[m:]
-        return _match(syllables, notes, unit)
     j = m
     for i in range(n, 0, -1):
         while j > i and cost[i][j - 1] <= cost[i][j]:
@@ -998,6 +1018,18 @@ def _find_navigation(score: Score, pages: list[dict], systems: list) -> set[int]
     return used
 
 
+_NOTICE = re.compile(r"©|\(c\)|copyright", re.I)
+
+
+def _too_many_words(words: list[dict], staff: dict) -> bool:
+    """Una nota legale in fondo alla pagina ha molte più parole di quante se ne possano cantare su quel rigo."""
+    columns: list[float] = []  # le note di uno stesso accordo contano una volta sola
+    for x, _ in staff["heads"]:
+        if not columns or x - columns[-1] > staff["unit"]:
+            columns.append(x)
+    return sum(len(LATIN.findall(w["text"])) > 1 for w in words) > max(12, 5 * len(columns))
+
+
 def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[int], used_words: set[int]) -> None:
     rows: dict[int, list] = {}
     for system_no, (page_no, staves, slots, first, count) in enumerate(systems):
@@ -1006,14 +1038,19 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
         # Solo parole vere: l'OCR scambia accordi ribattuti e parentesi per caratteri di altri alfabeti
         words = [
             w for w in page["words"]
-            if id(w) not in used_words and (LATIN.search(w["text"]) or w["text"].strip("_ ") in ("-", "–", "—"))
+            if id(w) not in used_words and (LATIN.search(w["text"]) or w["text"].strip() in ("-", "–", "—", "_"))
             and not any(b[0] - (b[2] - b[0]) < (w["x0"] + w["x1"]) / 2 < b[2] + (b[2] - b[0]) and b[1] - 2 * (b[2] - b[0]) < w["y"] < b[3] for b in boxes)
         ]  # fmt: skip
         for position, (staff, slot) in enumerate(zip(staves, slots)):
             unit = staff["unit"]
             following = staves[position + 1] if position + 1 < len(staves) else None
             near = []
+            # Sotto l'ultimo rigo può esserci la nota di copyright: da lì in giù non è più testo cantato
+            notices = [w["y"] for w in page["words"] if _NOTICE.match(w["text"]) and w["y"] > line_y(staff, w["x0"], -1)]
+            floor = min(notices) - 0.5 * unit if notices and following is None else float("inf")
             for word in words:
+                if word["y"] > floor:
+                    continue
                 x = (word["x0"] + word["x1"]) / 2
                 if not staff["grid"][0][0] - 2 * unit <= x <= staff["grid"][-1][0] + 2 * unit:
                     continue
@@ -1033,6 +1070,8 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
                 lines[-1].append(item)
             for line in lines:
                 line_words = [w for _, w in line]
+                if following is None and _too_many_words(line_words, staff):
+                    break
                 # Righe di soli accordi, anche se l'OCR ne ha storpiato qualcuno
                 names = sum(parse_chord(w["text"]) is not None for w in line_words)
                 if names == len(line_words) or (names >= 3 and names >= 0.7 * len(line_words)):
@@ -1044,7 +1083,8 @@ def _place_lyrics(score: Score, pages: list[dict], systems: list, offsets: list[
     if not rows:
         return
     weight = {p: sum(len(LATIN.findall(w["text"])) for _, ws, *_ in r for w in ws) for p, r in rows.items()}
-    main = max(weight, key=weight.get)
+    # Il testo cantato accompagna più sistemi; una scritta lunga in fondo alla pagina sta sotto uno solo
+    main = max(weight, key=lambda p: (len({r[0] for r in rows[p]}), weight[p]))
     if weight[main] < 6:
         return
 

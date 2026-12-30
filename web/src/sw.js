@@ -18,6 +18,13 @@ self.addEventListener("activate", event => {
   })());
 });
 
+// La versione nuova prende il posto della vecchia solo se l'app è aperta in una scheda sola:
+// un'altra potrebbe essere a metà di una lettura
+self.addEventListener("message", event => {
+  if (event.data !== "subentra") return;
+  event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(open => open.length < 2 && self.skipWaiting()));
+});
+
 self.addEventListener("fetch", event => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== location.origin) return;
