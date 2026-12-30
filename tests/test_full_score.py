@@ -1,7 +1,10 @@
 """Partiture con molti strumenti: nomi dei pentagrammi, traspositori, diagrammi più avanti sul manico."""
 
+import xml.etree.ElementTree as ET
+
 import pytest
 
+from image2musicxml.convert import write_all
 from image2musicxml.reader import parse_chord
 from image2musicxml.score import build_score, chord_label
 from test_score import BAR, DIAGRAM, HEAD, JOIN, WHOLE, n, page, r, sign, staff, word
@@ -105,3 +108,11 @@ def test_octave_signs_and_dynamics_are_not_lyrics():
     noise = [word(t, x, 180) for t, x in (("8va", 185), ("loco", 385), ("mf<", 585), ("mp", 785))]
     tokens = HEAD + [n("4", "C4", x=x) for x in (200, 400, 600, 800)] + [BAR]
     assert build_score([page([staff(tokens)], words=noise)]).lyrics_parts == []
+
+
+def test_accidentals_are_written_once_per_measure(tmp_path):
+    notes = [n("4", "F4", "#"), n("4", "F4", "#"), n("4", "F4"), n("4", "B4", "b"), BAR, n("1", "F4", "#"), BAR]
+    score = build_score([page([staff(key(-1) + notes)])])
+    write_all(score, tmp_path)
+    written = [[a.text for a in note.findall("accidental")] for note in ET.parse(tmp_path / "spartito.musicxml").iter("note")]
+    assert written == [["sharp"], [], ["natural"], [], ["sharp"]]
