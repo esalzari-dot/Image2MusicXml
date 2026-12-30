@@ -245,7 +245,7 @@
       return { warnings: result.warnings, preview: await preview.ask({ musicxml: result.musicxml }) };
     },
     async download(_, kind, title) {
-      const name = `${title.replace(/[^\p{L}\p{N}\-_ ]/gu, "").trim() || "spartito"}.${kind}`;
+      const name = `${title.replace(/[\\/:*?"<>|\p{C}\s]+/gu, " ").replace(/^[. ]+/, "").slice(0, 100).trim() || "spartito"}.${kind}`;
       const file = new File([await readers[0].ask({ command: "file", kind })], name, { type: { mid: "audio/midi", mscz: "application/octet-stream", musicxml: "application/xml" }[kind] });
       // Un'app installata su iPhone non ha la cartella dei download: si passa dalla condivisione
       if (phone && navigator.canShare?.({ files: [file] })) {

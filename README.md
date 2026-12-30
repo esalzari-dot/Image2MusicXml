@@ -25,7 +25,8 @@ image2musicxml
 ```
 
 Si apre una pagina nel browser: carica le pagine, scegli il pentagramma per la tablatura,
-controlla le battute segnalate, correggi testo e accordi, scarica i file.
+controlla le battute segnalate, correggi testo e accordi, scarica i file. Il titolo scritto in cima
+alla prima pagina diventa il titolo dello spartito e il nome dei file; si può correggere.
 
 Senza interfaccia:
 
@@ -102,12 +103,18 @@ Segno, coda, D.S., D.C. e Fine vengono riconosciuti e seguiti nel MIDI, in MuseS
 si correggono nel riquadro «Segno e coda». Se il PDF esce da un programma di notazione, testo e nomi
 degli accordi si leggono direttamente dal file; per foto e scansioni si usa l'OCR.
 
+## Partiture con molti strumenti
+
+I nomi a sinistra dei pentagrammi («Soprano», «S.», «Cl.») danno il nome alle parti e servono a riconoscerle nei
+sistemi che ne mostrano solo alcune. Clarinetti, corni e altri strumenti traspositori vengono riportati in suoni
+reali. Se nello stesso PDF c'è un secondo brano, conviene convertirlo da solo.
+
 ## Limiti
 
 - Solo spartiti stampati: non legge manoscritti né tablature già esistenti.
 - Le note dei PDF vengono lette come immagini, anche se il testo si prende dal file.
 - Dinamiche, articolazioni e legature di frase non vengono riportate.
-- Diagrammi di accordi a sei corde; un eventuale numero di tasto accanto al riquadro ("5fr") non viene letto.
+- Diagrammi di accordi a sei corde.
 - La diteggiatura della tablatura è una proposta: segue i diagrammi quando ci sono.
 - Le battute che non tornano vengono segnalate; una nota sbagliata ma della durata giusta no.
 

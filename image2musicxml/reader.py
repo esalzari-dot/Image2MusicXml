@@ -276,6 +276,7 @@ def parse_chord(text: str) -> dict | None:
     if italian:
         text = _ITALIAN[italian[1].upper()] + text[italian.end() :]
     text = re.sub(r"/(DO|RE|MI|FA|SOL|LA|SI)(?=[b#]?$)", lambda m: "/" + _ITALIAN[m[1].upper()], text, flags=re.I)
+    text = re.sub(r"^([A-G][b#])[oO0](?=$|/|7)", r"\1°", text)  # il cerchietto di diminuito letto come lettera
     match = _CHORD.match(text)
     if not match:
         return None
@@ -286,7 +287,8 @@ def parse_chord(text: str) -> dict | None:
 def _ocr_words(image: np.ndarray, x0: float = 0, y0: float = 0, scale: float = 1) -> list[dict]:
     """Parole riconosciute con la loro posizione, in coordinate della pagina."""
     # RapidOCR ricorda le opzioni della chiamata precedente: vanno passate sempre tutte
-    result = _get_ocr()(image, use_det=True, use_cls=True, use_rec=True, return_word_box=True)
+    # Niente use_cls: capovolgeva sillabe dritte ("ri-e" diventava "e-r"); una pagina capovolta non si legge comunque
+    result = _get_ocr()(image, use_det=True, use_cls=False, use_rec=True, return_word_box=True)
     words = []
     if getattr(result, "boxes", None) is None or not result.word_results:
         return words
@@ -305,6 +307,30 @@ def _ocr_words(image: np.ndarray, x0: float = 0, y0: float = 0, scale: float = 1
                 }
             )
     return words
+
+
+def _staff_labels(image: np.ndarray, systems: list[dict], words: list[dict], ocr: bool) -> None:
+    """Mette in staff["label"] il nome scritto a sinistra di ogni pentagramma: 'Soprano', 'S.', 'Clarinet in Bb'."""
+    for staff in (s for row in systems for s in row["staves"]):
+        unit, x0 = staff["unit"], staff["grid"][0][0]
+        top, bottom = line_y(staff, x0, 0), line_y(staff, x0, -1)
+        near = [
+            w for w in words
+            if x0 - 14 * unit < w["x0"] and w["x1"] < x0 + 0.3 * unit and top - unit < w["y"] < bottom + unit and LATIN.search(w["text"])
+        ]  # fmt: skip
+        near.sort(key=lambda w: (round((w["y"] - top) / (2 * unit)), w["x0"]))
+        staff["label"] = " ".join(w["text"] for w in near)
+        if near or not ocr:
+            continue
+        # Un'abbreviazione di una lettera sfugge spesso alla ricerca del testo: si guarda dove dovrebbe stare
+        crop = image[int(max(0, top)) : int(bottom), int(max(0, x0 - 8 * unit)) : int(max(0, x0 - 0.9 * unit))]
+        if min(crop.shape[:2]) < 6:
+            continue
+        crop = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        out = _get_ocr()(crop, use_det=False, use_cls=False, use_rec=True, return_word_box=False)
+        text, score = (out.txts or [""])[0].strip(), float((out.scores or [0])[0])
+        if score > 0.6 and re.fullmatch(r"(?:[A-Z][a-z]*\.? ?){1,3}", text):
+            staff["label"] = text
 
 
 def _chord_name(image: np.ndarray, diagram: dict, unit: float, words: list[dict]) -> tuple[dict | None, str]:
@@ -359,12 +385,16 @@ def _read_text(
 ) -> tuple[list[dict], list[dict], float | None]:
     unit = float(np.median([s["unit"] for row in systems for s in row["staves"]]))
     words = _page_words(image, systems) if written is None else written
+    _staff_labels(image, systems, words, written is None)
 
     chords = []
     for diagram in find_diagrams(gray, unit):
         chord, text = _chord_name(image, diagram, unit, words)
         x0, y0, x1, _ = diagram["box"]
-        chords.append({"chord": chord, "text": text, "x": (x0 + x1) / 2, "y": y0, "diagram": diagram})
+        strings = [s for s, _ in diagram["dots"]]
+        # Una corda si preme in un punto solo: più pallini su molte corde sono ombra, non un diagramma
+        dark = len(strings) - len(set(strings)) > 2
+        chords.append({"chord": chord, "text": text, "x": (x0 + x1) / 2, "y": y0, "diagram": None if dark else diagram, "unsure": dark})
 
     names: list[tuple[dict, list[dict]]] = []
     # Nomi di accordi senza diagramma: parole isolate sopra un sistema
@@ -386,7 +416,8 @@ def _read_text(
             continue
         same_row = [w for w in words if abs(w["y"] - word["y"]) < unit and not any(w is g for g in group)]
         in_lyrics = any(re.search(r"[a-zàèéìòù]{3}", w["text"]) and not parse_chord(w["text"]) for w in same_row)
-        near = any(abs(c["x"] - x) < 3 * unit and abs(c["y"] - word["y"]) < 7 * unit for c in chords)
+        # Un pezzo del nome già letto sopra il diagramma, come la B di «Bb°/Ab», non è un altro accordo
+        near = any(abs(c["x"] - x) < (4.5 if c["diagram"] else 3) * unit and abs(c["y"] - word["y"]) < 7 * unit for c in chords)
         if not near and not in_lyrics:
             chords.append({"chord": chord, "text": word["text"], "x": x, "y": word["y"], "diagram": None})
     first = systems[0]["staves"][0]

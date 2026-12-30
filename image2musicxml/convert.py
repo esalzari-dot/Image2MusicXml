@@ -11,6 +11,7 @@ from .musicxml import write_musicxml
 from .reader import parse_chord
 from .score import Score, build_score, chord_label, lyric_notes, lyrics_to_text, text_to_lyrics
 from .tab import TUNINGS, make_tab, shift_octaves
+from .title import find_title
 
 
 NAVIGATION = ("segno", "to_coda", "jump", "coda", "fine")
@@ -18,7 +19,7 @@ NAVIGATION = ("segno", "to_coda", "jump", "coda", "fine")
 
 @dataclass
 class Choices:
-    title: str = ""
+    title: str | None = None  # None = come letto
     tempo: float | None = None
     parts: list[dict] = field(default_factory=list)  # nome, programma, ottava per ogni parte
     lyrics: list[dict] = field(default_factory=list)  # riga di sistema, strofa, testo
@@ -35,7 +36,7 @@ def choices_from(body: dict) -> Choices:
     if tuning not in TUNINGS:
         raise ValueError("accordatura sconosciuta")
     return Choices(
-        title=str(body.get("title", ""))[:200],
+        title=None if body.get("title") is None else str(body["title"])[:200],
         tempo=min(400.0, max(10.0, float(body["tempo"]))) if body.get("tempo") else None,
         parts=body.get("parts", []),
         lyrics=body.get("lyrics", []),
@@ -49,7 +50,7 @@ def choices_from(body: dict) -> Choices:
 
 def overview(pages: list[dict]) -> dict:
     """Quello che l'interfaccia mostra appena finita la lettura."""
-    return describe(build_score(pages)) | {
+    return describe(build_score(pages, find_title(pages))) | {
         "pages": [{"width": p["width"], "height": p["height"]} for p in pages],
         "tunings": {key: name for key, (name, _) in TUNINGS.items()},
     }
@@ -121,7 +122,7 @@ def _set_navigation(score: Score, wanted: dict[str, int]) -> None:
 
 
 def apply_choices(pages: list[dict], choices: Choices) -> Score:
-    score = build_score(pages, choices.title)
+    score = build_score(pages, find_title(pages) if choices.title is None else choices.title)
     if choices.tempo:
         score.tempo, score.tempo_found = choices.tempo, True
     for part, wanted in zip(score.parts, choices.parts):

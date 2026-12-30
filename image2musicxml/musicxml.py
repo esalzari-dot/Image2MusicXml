@@ -105,7 +105,26 @@ def _harmony(measure: ET.Element, symbol: ChordSymbol, now: F) -> None:
         _add(harmony, "offset", _ticks(symbol.beat - now))
 
 
-def _note(measure: ET.Element, event: Event, voice: int, part: Part, tuplet: tuple[bool, bool, F] | None) -> None:
+_SIGNS = {-2: "flat-flat", -1: "flat", 0: "natural", 1: "sharp", 2: "double-sharp"}
+
+
+def _accidentals(events: list[Event], key: int) -> dict[int, str]:
+    """Le alterazioni da scrivere davanti alle note: id(nota) -> segno. MuseScore le ricava da solo, altri programmi no."""
+    altered = "FCGDAEB"[:key] if key > 0 else "BEADGCF"[: -key] if key < 0 else ""
+    now: dict[tuple[str, int], int] = {}
+    signs = {}
+    for event in sorted(events, key=lambda e: (e.onset, not e.grace, e.voice)):
+        for note in event.notes:
+            place = (note.step, note.octave)
+            usual = (1 if key > 0 else -1) if note.step in altered else 0
+            if note.tie_stop or now.get(place, usual) == note.alter:
+                continue
+            now[place] = note.alter
+            signs[id(note)] = _SIGNS.get(note.alter, "natural")
+    return signs
+
+
+def _note(measure: ET.Element, event: Event, voice: int, part: Part, tuplet: tuple[bool, bool, F] | None, signs: dict[int, str]) -> None:
     for index, note in enumerate(event.notes or [None]):
         element = _add(measure, "note")
         if event.hidden and note is None:
@@ -132,6 +151,8 @@ def _note(measure: ET.Element, event: Event, voice: int, part: Part, tuplet: tup
         _add(element, "type", TYPES.get(event.base, "quarter"))
         for _ in range(event.dots):
             _add(element, "dot")
+        if id(note) in signs:
+            _add(element, "accidental", signs[id(note)])
         if event.actual != 1:
             modification = _add(element, "time-modification")
             _add(modification, "actual-notes", event.actual)
@@ -160,6 +181,7 @@ def _note(measure: ET.Element, event: Event, voice: int, part: Part, tuplet: tup
 
 def _measure_events(measure: ET.Element, part: Part, events: list[Event], info: MeasureInfo, chords: list[ChordSymbol]) -> None:
     waiting = sorted(chords, key=lambda c: c.beat)
+    signs = {} if part.tab else _accidentals(events, info.key)
     for number, own in enumerate(voices(events)):
         if number:
             _add(_add(measure, "backup"), "duration", _ticks(info.length))
@@ -168,7 +190,7 @@ def _measure_events(measure: ET.Element, part: Part, events: list[Event], info: 
             while waiting and number == 0 and waiting[0].beat < event.onset + event.dur:
                 _harmony(measure, waiting.pop(0), event.onset)
             full = len(own) == 1 and not event.notes
-            _note(measure, event, number + 1, part, groups.get(id(event)))
+            _note(measure, event, number + 1, part, groups.get(id(event)), signs)
             if full:
                 measure.findall("note")[-1].find("rest").set("measure", "yes")
 

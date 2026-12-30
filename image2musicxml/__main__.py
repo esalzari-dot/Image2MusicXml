@@ -19,7 +19,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="image2musicxml", description="Da foto, immagini e PDF di spartiti a MIDI, MuseScore e tablatura.")
     parser.add_argument("files", nargs="*", type=Path, help="foto, immagini o PDF, nell'ordine delle pagine")
     parser.add_argument("-o", "--cartella", type=Path, default=Path("."), help="dove scrivere i risultati")
-    parser.add_argument("--titolo", default="")
+    parser.add_argument("--titolo", help="se manca, quello letto in cima alla prima pagina")
     parser.add_argument("--tempo", type=float, help="pulsazioni al minuto, se non è scritto sullo spartito")
     parser.add_argument("--tab", type=int, metavar="N", help="crea la tablatura del pentagramma N (1 = il più alto)")
     parser.add_argument("--accordatura", default="standard")
